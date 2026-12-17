@@ -163,7 +163,7 @@ export const DataManagementPanel: React.FC<DataManagementPanelProps> = ({
           Reset settings &amp; database
         </h3>
         <p className="mt-1 text-xs leading-relaxed text-slate-500">
-          Restores default protection preferences, clears the website whitelist, and empties the local keyword database.
+          Restores default protection preferences, clears website rules and whitelists, and empties local keywords, Ayahs, and uploaded media.
         </p>
 
         <div className="mt-4">

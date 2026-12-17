@@ -9,9 +9,12 @@ import type {
   ProtectionStateResponseData,
   SoundStatusResponseData,
   VisualReminderResponseData,
+  WebsiteAccessCheckResponseData,
+  WebsiteDnrStatusResponseData,
 } from '../shared/messages';
 import { detectionController } from './detection-controller';
 import { navigationController } from './navigation-controller';
+import { websiteProtectionController } from './website-protection-controller';
 
 function isValidExtensionMessage(raw: unknown): raw is ExtensionMessage {
   if (!raw || typeof raw !== 'object') {
@@ -87,6 +90,33 @@ async function routeMessage(
 
     case 'STATE_UPDATED': {
       return { ok: true, data: undefined };
+    }
+
+    case 'SYNC_WEBSITE_RULES': {
+      const status: WebsiteDnrStatusResponseData =
+        await websiteProtectionController.reconcileRules();
+      return { ok: true, data: status };
+    }
+
+    case 'GET_WEBSITE_DNR_STATUS': {
+      const current = websiteProtectionController.getDnrStatus();
+      const status: WebsiteDnrStatusResponseData =
+        current.lastSyncedAt === 0
+          ? await websiteProtectionController.reconcileRules()
+          : current;
+      return { ok: true, data: status };
+    }
+
+    case 'CHECK_WEBSITE_ACCESS': {
+      const result = await websiteProtectionController.evaluateUrlAccess(
+        message.payload.url
+      );
+      const data: WebsiteAccessCheckResponseData = {
+        blocked: result.action === 'block',
+        hostname: result.requestHost,
+        categoryName: result.matchedCategory,
+      };
+      return { ok: true, data };
     }
 
     default: {

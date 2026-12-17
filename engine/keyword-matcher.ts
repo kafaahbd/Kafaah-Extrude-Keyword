@@ -55,7 +55,7 @@ export function compileKeywordRule(entry: KeywordEntry): CompiledKeywordRule | n
   if (isNonSpaceScript) {
     mode = 'bounded_literal';
     matchRule = 'exact_normalized_phrase';
-  } else if (tokens.length === 1 && tokens[0] === normalizedPhrase) {
+  } else if (tokens.length === 1 && tokens[0]?.value === normalizedPhrase) {
     mode = 'single_word';
     matchRule = 'exact_keyword';
   } else if (tokens.length > 1 && tokens.map((t) => t.value).join(' ') === normalizedPhrase) {

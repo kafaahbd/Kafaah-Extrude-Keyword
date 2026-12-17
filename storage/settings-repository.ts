@@ -137,6 +137,10 @@ export function validateSettings(raw: unknown): ExtensionSettings {
       typeof record.pageProtectionEnabled === 'boolean'
         ? record.pageProtectionEnabled
         : DEFAULT_SETTINGS.pageProtectionEnabled,
+    websiteProtectionEnabled:
+      typeof record.websiteProtectionEnabled === 'boolean'
+        ? record.websiteProtectionEnabled
+        : DEFAULT_SETTINGS.websiteProtectionEnabled,
     defaultBlockingMode: isValidBlockingMode(record.defaultBlockingMode)
       ? record.defaultBlockingMode
       : DEFAULT_SETTINGS.defaultBlockingMode,

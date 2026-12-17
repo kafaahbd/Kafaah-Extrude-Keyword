@@ -20,8 +20,8 @@ export class AudioPlayer {
   private audioContext: AudioContext | null = null;
   private activeOscillator: OscillatorNode | null = null;
   private activeGain: GainNode | null = null;
-  private modulationTimer: number | null = null;
-  private durationTimer: number | null = null;
+  private modulationTimer: ReturnType<typeof setInterval> | null = null;
+  private durationTimer: ReturnType<typeof setTimeout> | null = null;
   private activeAudioElement: HTMLAudioElement | null = null;
   private activeObjectUrl: string | null = null;
   private playing = false;

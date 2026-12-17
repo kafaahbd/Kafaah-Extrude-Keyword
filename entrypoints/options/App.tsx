@@ -4,8 +4,10 @@ import {
   BookKey,
   Database,
   Globe,
+  ShieldBan,
   SlidersHorizontal,
 } from 'lucide-react';
+import { browser } from 'wxt/browser';
 import { ReminderPreview } from '../../components/intervention/ReminderPreview';
 import { SoundAlertSettings } from '../../components/intervention/SoundAlertSettings';
 import { VisualReminderSettings } from '../../components/intervention/VisualReminderSettings';
@@ -16,8 +18,13 @@ import { ProtectionModeSelector } from '../../components/protection/ProtectionMo
 import { WhitelistManager } from '../../components/protection/WhitelistManager';
 import { BrandMark } from '../../components/ui/BrandMark';
 import { ToggleSwitch } from '../../components/ui/ToggleSwitch';
+import { WebsiteProtectionSettings } from '../../components/website/WebsiteProtectionSettings';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../shared/constants';
-import type { OptionsSectionId } from '../../shared/messages';
+import type {
+  MessageResponse,
+  OptionsSectionId,
+  WebsiteDnrStatusResponseData,
+} from '../../shared/messages';
 import type {
   BlockingMode,
   ExtensionSettings,
@@ -25,12 +32,22 @@ import type {
   KeywordEntry,
   MediaAsset,
   QuranAyah,
+  WebsiteCategory,
+  WebsiteDnrSyncStatus,
+  WebsiteRuleEntry,
+  WebsiteWhitelistEntry,
 } from '../../shared/types';
 import { ayahRepository, validateQuranAyahList } from '../../storage/ayah-repository';
 import { keywordRepository, validateKeywordList } from '../../storage/keyword-repository';
 import { mediaRepository } from '../../storage/media-repository';
 import { settingsRepository, validateSettings } from '../../storage/settings-repository';
 import { storageService } from '../../storage/storage-service';
+import {
+  validateCategoryList,
+  validateWebsiteRuleList,
+  validateWebsiteWhitelistList,
+  websiteRepository,
+} from '../../storage/website-repository';
 
 type SectionId = OptionsSectionId;
 
@@ -41,6 +58,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'general', label: 'General Settings', icon: SlidersHorizontal },
   { id: 'keywords', label: 'Keyword Database', icon: BookKey },
+  { id: 'website', label: 'Website Protection', icon: ShieldBan },
   { id: 'intervention', label: 'Intervention & Reminders', icon: BellRing },
   { id: 'whitelist', label: 'Website Whitelist', icon: Globe },
   { id: 'backup', label: 'Data & Reset', icon: Database },
@@ -53,6 +71,7 @@ function getInitialSection(): SectionId {
     if (
       section === 'general' ||
       section === 'keywords' ||
+      section === 'website' ||
       section === 'intervention' ||
       section === 'whitelist' ||
       section === 'backup'
@@ -71,8 +90,25 @@ export default function App() {
   const [keywords, setKeywords] = useState<KeywordEntry[]>([]);
   const [ayahs, setAyahs] = useState<QuranAyah[]>([]);
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([]);
+  const [websiteCategories, setWebsiteCategories] = useState<WebsiteCategory[]>([]);
+  const [websiteDomains, setWebsiteDomains] = useState<WebsiteRuleEntry[]>([]);
+  const [websiteWhitelist, setWebsiteWhitelist] = useState<WebsiteWhitelistEntry[]>([]);
+  const [dnrStatus, setDnrStatus] = useState<WebsiteDnrSyncStatus | null>(null);
   const [editingKeyword, setEditingKeyword] = useState<KeywordEntry | null>(null);
   const [loading, setLoading] = useState(true);
+
+  const syncWebsiteRules = useCallback(async () => {
+    try {
+      const response = (await browser.runtime.sendMessage({
+        type: 'SYNC_WEBSITE_RULES',
+      })) as MessageResponse<WebsiteDnrStatusResponseData> | undefined;
+      if (response?.ok) {
+        setDnrStatus(response.data);
+      }
+    } catch {
+      // Ignore transient worker messaging errors.
+    }
+  }, []);
 
   const refreshMedia = useCallback(async () => {
     mediaRepository.invalidateCache();
@@ -82,17 +118,37 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [loadedSettings, loadedKeywords, loadedAyahs, loadedMedia] =
-        await Promise.all([
-          settingsRepository.getSettings(),
-          keywordRepository.getAll(),
-          ayahRepository.getAll(),
-          mediaRepository.listMedia(),
-        ]);
+      const [
+        loadedSettings,
+        loadedKeywords,
+        loadedAyahs,
+        loadedMedia,
+        loadedWebsite,
+      ] = await Promise.all([
+        settingsRepository.getSettings(),
+        keywordRepository.getAll(),
+        ayahRepository.getAll(),
+        mediaRepository.listMedia(),
+        websiteRepository.ensureInitialized(),
+      ]);
       setSettings(loadedSettings);
       setKeywords(loadedKeywords);
       setAyahs(loadedAyahs);
       setMediaAssets(loadedMedia);
+      setWebsiteCategories(loadedWebsite.categories);
+      setWebsiteDomains(loadedWebsite.domains);
+      setWebsiteWhitelist(loadedWebsite.whitelist);
+
+      try {
+        const statusRes = (await browser.runtime.sendMessage({
+          type: 'GET_WEBSITE_DNR_STATUS',
+        })) as MessageResponse<WebsiteDnrStatusResponseData> | undefined;
+        if (statusRes?.ok) {
+          setDnrStatus(statusRes.data);
+        }
+      } catch {
+        // Ignore if background unavailable in preview.
+      }
     } finally {
       setLoading(false);
     }
@@ -110,6 +166,21 @@ export default function App() {
       }
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.AYAHS)) {
         setAyahs(validateQuranAyahList(changes[STORAGE_KEYS.AYAHS]));
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_CATEGORIES)) {
+        setWebsiteCategories(
+          validateCategoryList(changes[STORAGE_KEYS.WEBSITE_CATEGORIES])
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_RULES)) {
+        setWebsiteDomains(
+          validateWebsiteRuleList(changes[STORAGE_KEYS.WEBSITE_RULES])
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_WHITELIST)) {
+        setWebsiteWhitelist(
+          validateWebsiteWhitelistList(changes[STORAGE_KEYS.WEBSITE_WHITELIST])
+        );
       }
     });
 
@@ -208,12 +279,17 @@ export default function App() {
       keywordRepository.clearAll(),
       ayahRepository.clearAll(),
       mediaRepository.clearAllMedia(),
+      websiteRepository.resetWebsiteData(),
     ]);
     setSettings(resetSettings);
     setKeywords([]);
     setAyahs([]);
     setMediaAssets([]);
+    setWebsiteCategories([]);
+    setWebsiteDomains([]);
+    setWebsiteWhitelist([]);
     setEditingKeyword(null);
+    await syncWebsiteRules();
   };
 
   return (
@@ -249,7 +325,7 @@ export default function App() {
           <div className="hidden border-t border-slate-200 px-5 py-4 text-xs text-slate-500 lg:block">
             <p className="font-medium text-slate-700">Local processing</p>
             <p className="mt-1 leading-relaxed">
-              Keywords, Quran Ayahs, and uploaded media remain strictly in browser local storage.
+              Keywords, domain blocking rules, Quran Ayahs, and uploaded media remain strictly in browser local storage.
             </p>
           </div>
         </aside>
@@ -384,6 +460,110 @@ export default function App() {
                       onDelete={(id) => void handleDeleteKeyword(id)}
                     />
                   </div>
+                )}
+
+                {activeSection === 'website' && (
+                  <WebsiteProtectionSettings
+                    websiteProtectionEnabled={settings.websiteProtectionEnabled}
+                    dnrStatus={dnrStatus}
+                    categories={websiteCategories}
+                    domains={websiteDomains}
+                    whitelist={websiteWhitelist}
+                    onToggleWebsiteProtection={async (enabled) => {
+                      await updateSettings({ websiteProtectionEnabled: enabled });
+                      await syncWebsiteRules();
+                    }}
+                    onSyncRules={syncWebsiteRules}
+                    onAddDomain={async (payload) => {
+                      const res = await websiteRepository.addDomain(payload);
+                      if (res.ok) {
+                        setWebsiteDomains(res.domains);
+                        await syncWebsiteRules();
+                      }
+                      return { ok: res.ok, error: res.error };
+                    }}
+                    onUpdateDomain={async (id, patch) => {
+                      const res = await websiteRepository.updateDomain(id, patch);
+                      if (res.ok) {
+                        setWebsiteDomains(res.domains);
+                        await syncWebsiteRules();
+                      }
+                      return { ok: res.ok, error: res.error };
+                    }}
+                    onDeleteDomain={async (id) => {
+                      const res = await websiteRepository.removeDomain(id);
+                      setWebsiteDomains(res.domains);
+                      await syncWebsiteRules();
+                    }}
+                    onAddCategory={async (name) => {
+                      const res = await websiteRepository.addCategory(name);
+                      if (res.ok) {
+                        setWebsiteCategories(res.categories);
+                        await syncWebsiteRules();
+                      }
+                      return { ok: res.ok, error: res.error };
+                    }}
+                    onRenameCategory={async (id, name) => {
+                      const res = await websiteRepository.renameCategory(id, name);
+                      if (res.ok) {
+                        setWebsiteCategories(res.categories);
+                        await syncWebsiteRules();
+                      }
+                      return { ok: res.ok, error: res.error };
+                    }}
+                    onToggleCategory={async (id, enabled) => {
+                      const res = await websiteRepository.toggleCategory(id, enabled);
+                      setWebsiteCategories(res.categories);
+                      await syncWebsiteRules();
+                    }}
+                    onDeleteCategory={async (id) => {
+                      const res = await websiteRepository.deleteCategory(id);
+                      setWebsiteCategories(res.categories);
+                      setWebsiteDomains(res.domains);
+                      await syncWebsiteRules();
+                    }}
+                    onAddWhitelist={async (input) => {
+                      const res = await websiteRepository.addWhitelistEntry(input);
+                      if (res.ok) {
+                        setWebsiteWhitelist(res.whitelist);
+                        await syncWebsiteRules();
+                      }
+                      return { ok: res.ok, error: res.error };
+                    }}
+                    onToggleWhitelist={async (id, enabled) => {
+                      const res = await websiteRepository.updateWhitelistEntry(id, {
+                        enabled,
+                      });
+                      setWebsiteWhitelist(res.whitelist);
+                      await syncWebsiteRules();
+                    }}
+                    onToggleWhitelistSubdomains={async (id, includeSubdomains) => {
+                      const res = await websiteRepository.updateWhitelistEntry(id, {
+                        includeSubdomains,
+                      });
+                      setWebsiteWhitelist(res.whitelist);
+                      await syncWebsiteRules();
+                    }}
+                    onDeleteWhitelist={async (id) => {
+                      const res = await websiteRepository.removeWhitelistEntry(id);
+                      setWebsiteWhitelist(res.whitelist);
+                      await syncWebsiteRules();
+                    }}
+                    onExportWebsiteData={async () => {
+                      const exported = await websiteRepository.exportData();
+                      return JSON.stringify(exported, null, 2);
+                    }}
+                    onImportWebsiteData={async (rawJson, mode) => {
+                      const res = await websiteRepository.importData(rawJson, mode);
+                      if (res.ok) {
+                        setWebsiteCategories(res.categories);
+                        setWebsiteDomains(res.domains);
+                        setWebsiteWhitelist(res.whitelist);
+                        await syncWebsiteRules();
+                      }
+                      return res;
+                    }}
+                  />
                 )}
 
                 {activeSection === 'intervention' && (

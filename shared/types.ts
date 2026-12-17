@@ -65,6 +65,7 @@ export interface ExtensionSettings {
   protectionEnabled: boolean;
   searchProtectionEnabled: boolean;
   pageProtectionEnabled: boolean;
+  websiteProtectionEnabled: boolean;
   defaultBlockingMode: BlockingMode;
   whitelist: string[];
   intervention: InterventionSettings;
@@ -100,4 +101,51 @@ export interface KeywordDatabaseExport {
 export interface ProtectionStateSnapshot {
   settings: ExtensionSettings;
   keywords: KeywordEntry[];
+}
+
+export interface WebsiteCategory {
+  id: string;
+  name: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WebsiteRuleEntry {
+  id: string;
+  ruleId: number;
+  hostname: string;
+  includeSubdomains: boolean;
+  categoryId: string | null;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WebsiteWhitelistEntry {
+  id: string;
+  ruleId: number;
+  hostname: string;
+  includeSubdomains: boolean;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WebsiteRuleExport {
+  schemaVersion: 1;
+  exportedAt: string;
+  categories: WebsiteCategory[];
+  domains: WebsiteRuleEntry[];
+  whitelist: WebsiteWhitelistEntry[];
+}
+
+export interface WebsiteDnrSyncStatus {
+  supported: boolean;
+  redirectSupported: boolean;
+  mode: 'dnr_redirect' | 'dnr_block_fallback' | 'unsupported';
+  activeBlockRules: number;
+  activeAllowRules: number;
+  lastSyncedAt: number;
+  error?: string;
 }

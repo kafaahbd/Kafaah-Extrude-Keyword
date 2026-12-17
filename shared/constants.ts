@@ -1,12 +1,16 @@
 import type { ExtensionSettings, InterventionSettings } from './types';
 
-export const APP_NAME = 'Kafaah Extrude Keyword';
-export const APP_VERSION = '0.2.0';
+export const APP_NAME = 'Kafaah Web Parenting';
+export const APP_VERSION = '0.3.0';
 
 export const STORAGE_KEYS = {
   SETTINGS: 'kafaah_settings_v1',
   KEYWORDS: 'kafaah_keywords_v1',
   AYAHS: 'kafaah_ayahs_v1',
+  WEBSITE_RULES: 'kafaah_website_rules_v1',
+  WEBSITE_CATEGORIES: 'kafaah_website_categories_v1',
+  WEBSITE_WHITELIST: 'kafaah_website_whitelist_v1',
+  MIGRATIONS: 'kafaah_migrations_v1',
 } as const;
 
 export const LIMITS = {
@@ -74,6 +78,26 @@ export const DEFAULT_CATEGORIES: readonly string[] = [
   'Custom',
 ];
 
+export const SUGGESTED_WEBSITE_CATEGORIES: readonly string[] = [
+  'Restricted Websites',
+  'Adult Content',
+  'Custom Category',
+];
+
+export const WEBSITE_LIMITS = {
+  MAX_DOMAIN_RULES: 1500,
+  MAX_WHITELIST_RULES: 500,
+  MAX_CATEGORIES: 100,
+  MAX_CATEGORY_NAME_LENGTH: 60,
+  MIN_DYNAMIC_RULE_ID: 100_000,
+  MAX_DYNAMIC_RULE_ID: 999_999,
+  BLOCK_RULE_ID_OFFSET: 100_000,
+  ALLOW_RULE_ID_OFFSET: 500_000,
+  ALLOW_RULE_PRIORITY: 100,
+  EXACT_BLOCK_RULE_PRIORITY: 20,
+  SUBDOMAIN_BLOCK_RULE_PRIORITY: 10,
+} as const;
+
 export const TEST_PHRASE_SAMPLE = {
   phrase: 'kafaah test phrase',
   category: 'Custom',
@@ -83,6 +107,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   protectionEnabled: true,
   searchProtectionEnabled: true,
   pageProtectionEnabled: true,
+  websiteProtectionEnabled: true,
   defaultBlockingMode: 'block_page',
   whitelist: [],
   intervention: { ...DEFAULT_INTERVENTION_SETTINGS },

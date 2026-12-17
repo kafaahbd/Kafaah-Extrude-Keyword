@@ -11,15 +11,25 @@ export default defineConfig({
     const isFirefox = browser === 'firefox';
 
     return {
-      name: 'Kafaah Extrude Keyword',
-      short_name: 'Kafaah Keyword',
+      name: 'Kafaah Web Parenting',
+      short_name: 'Kafaah Parenting',
       description:
-        'Privacy-first local keyword and phrase protection across searches and webpage content.',
-      version: '0.2.0',
-      permissions: isFirefox ? ['storage', 'tabs'] : ['storage', 'tabs', 'offscreen'],
+        'A privacy-focused browser protection extension with keyword, website, and content protection features.',
+      version: '0.3.0',
+      permissions: isFirefox
+        ? ['storage', 'tabs', 'declarativeNetRequest']
+        : ['storage', 'tabs', 'offscreen', 'declarativeNetRequest'],
       host_permissions: ['http://*/*', 'https://*/*'],
+      web_accessible_resources: isFirefox
+        ? (['blocked.html'] as unknown as Array<{ resources: string[]; matches: string[] }>)
+        : [
+            {
+              resources: ['blocked.html'],
+              matches: ['http://*/*', 'https://*/*'],
+            },
+          ],
       action: {
-        default_title: 'Kafaah Extrude Keyword',
+        default_title: 'Kafaah Web Parenting',
       },
       icons: {
         16: 'icons/icon-16.png',
@@ -32,7 +42,10 @@ export default defineConfig({
             browser_specific_settings: {
               gecko: {
                 id: 'kafaah-extrude-keyword@kafaah.local',
-                strict_min_version: '109.0',
+                strict_min_version: '113.0',
+                data_collection_permissions: {
+                  required: ['none'],
+                },
               },
             },
           }

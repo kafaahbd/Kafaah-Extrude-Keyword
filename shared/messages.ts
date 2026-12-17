@@ -8,11 +8,13 @@ import type {
   ExtensionSettings,
   KeywordEntry,
   SoundAlertType,
+  WebsiteDnrSyncStatus,
 } from './types';
 
 export type OptionsSectionId =
   | 'general'
   | 'keywords'
+  | 'website'
   | 'intervention'
   | 'whitelist'
   | 'backup';
@@ -87,6 +89,18 @@ export type ExtensionMessage =
     }
   | {
       type: 'OFFSCREEN_STOP_AUDIO';
+    }
+  | {
+      type: 'SYNC_WEBSITE_RULES';
+    }
+  | {
+      type: 'GET_WEBSITE_DNR_STATUS';
+    }
+  | {
+      type: 'CHECK_WEBSITE_ACCESS';
+      payload: {
+        url: string;
+      };
     };
 
 export interface MessageSuccessResponse<T = undefined> {
@@ -117,3 +131,9 @@ export interface ProtectionStateResponseData {
 export type ExecuteInterventionResponseData = InterventionExecutionResult;
 export type VisualReminderResponseData = VisualReminderPayload;
 export type SoundStatusResponseData = AudioPlaybackStatus;
+export type WebsiteDnrStatusResponseData = WebsiteDnrSyncStatus;
+export interface WebsiteAccessCheckResponseData {
+  blocked: boolean;
+  hostname?: string;
+  categoryName?: string;
+}

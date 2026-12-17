@@ -2,6 +2,8 @@ import { browser } from 'wxt/browser';
 import type {
   ActiveTabInfo,
   BrowserFamily,
+  DnrUpdateResult,
+  NativeDnrRule,
   NavigationResult,
   RuntimeCapabilities,
 } from './browser-types';
@@ -52,6 +54,116 @@ export function hasOffscreenAudioSupport(): boolean {
   return getOffscreenApi() !== null;
 }
 
+interface DeclarativeNetRequestApiLike {
+  MAX_NUMBER_OF_DYNAMIC_RULES?: number;
+  MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES?: number;
+  getDynamicRules?: () => Promise<NativeDnrRule[]>;
+  updateDynamicRules?: (options: {
+    removeRuleIds?: number[];
+    addRules?: NativeDnrRule[];
+  }) => Promise<void>;
+}
+
+function getDeclarativeNetRequestApi(): DeclarativeNetRequestApiLike | null {
+  try {
+    const maybeBrowserDnr = (
+      browser as unknown as { declarativeNetRequest?: DeclarativeNetRequestApiLike }
+    )?.declarativeNetRequest;
+    if (
+      maybeBrowserDnr &&
+      typeof maybeBrowserDnr.getDynamicRules === 'function' &&
+      typeof maybeBrowserDnr.updateDynamicRules === 'function'
+    ) {
+      return maybeBrowserDnr;
+    }
+
+    const maybeChromeDnr = (
+      globalThis as unknown as {
+        chrome?: { declarativeNetRequest?: DeclarativeNetRequestApiLike };
+      }
+    )?.chrome?.declarativeNetRequest;
+    if (
+      maybeChromeDnr &&
+      typeof maybeChromeDnr.getDynamicRules === 'function' &&
+      typeof maybeChromeDnr.updateDynamicRules === 'function'
+    ) {
+      return maybeChromeDnr;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function hasDeclarativeNetRequestSupport(): boolean {
+  return getDeclarativeNetRequestApi() !== null;
+}
+
+export function getMaxDynamicRulesQuota(): number {
+  const api = getDeclarativeNetRequestApi();
+  if (!api) {
+    return 0;
+  }
+  if (
+    typeof api.MAX_NUMBER_OF_DYNAMIC_RULES === 'number' &&
+    api.MAX_NUMBER_OF_DYNAMIC_RULES > 0
+  ) {
+    return api.MAX_NUMBER_OF_DYNAMIC_RULES;
+  }
+  if (
+    typeof api.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES === 'number' &&
+    api.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES > 0
+  ) {
+    return api.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES;
+  }
+  return 5000;
+}
+
+export async function getDynamicRulesSafe(): Promise<{
+  ok: boolean;
+  rules: NativeDnrRule[];
+  error?: string;
+}> {
+  const api = getDeclarativeNetRequestApi();
+  if (!api || typeof api.getDynamicRules !== 'function') {
+    return { ok: false, rules: [], error: 'declarativeNetRequest_unsupported' };
+  }
+
+  try {
+    const rules = await api.getDynamicRules();
+    return { ok: true, rules: Array.isArray(rules) ? rules : [] };
+  } catch (error) {
+    return {
+      ok: false,
+      rules: [],
+      error: error instanceof Error ? error.message : 'get_dynamic_rules_failed',
+    };
+  }
+}
+
+export async function updateDynamicRulesSafe(options: {
+  removeRuleIds?: number[];
+  addRules?: NativeDnrRule[];
+}): Promise<DnrUpdateResult> {
+  const api = getDeclarativeNetRequestApi();
+  if (!api || typeof api.updateDynamicRules !== 'function') {
+    return { ok: false, error: 'declarativeNetRequest_unsupported' };
+  }
+
+  try {
+    await api.updateDynamicRules({
+      removeRuleIds: options.removeRuleIds ?? [],
+      addRules: options.addRules ?? [],
+    });
+    return { ok: true };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'update_dynamic_rules_failed',
+    };
+  }
+}
+
 export function detectRuntimeCapabilities(): RuntimeCapabilities {
   let browserFamily: BrowserFamily = 'unknown';
 
@@ -72,6 +184,7 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
     hasTabsGoBack: typeof browser?.tabs?.goBack === 'function',
     hasOpenOptionsPage: typeof browser?.runtime?.openOptionsPage === 'function',
     hasOffscreenApi: hasOffscreenAudioSupport(),
+    hasDeclarativeNetRequest: hasDeclarativeNetRequestSupport(),
   };
 }
 
@@ -90,6 +203,7 @@ export async function ensureOffscreenAudioDocument(): Promise<boolean> {
   if (!offscreen || typeof offscreen.createDocument !== 'function') {
     return false;
   }
+  const createDocument = offscreen.createDocument.bind(offscreen);
 
   if (offscreenCreationPromise) {
     return offscreenCreationPromise;
@@ -105,7 +219,7 @@ export async function ensureOffscreenAudioDocument(): Promise<boolean> {
       }
 
       const offscreenUrl = browser.runtime.getURL('/offscreen.html');
-      await offscreen.createDocument({
+      await createDocument({
         url: offscreenUrl,
         reasons: ['AUDIO_PLAYBACK'],
         justification:
@@ -198,7 +312,7 @@ export async function getActiveTabInfo(): Promise<ActiveTabInfo | null> {
  * Opens the extension options page with fallback to creating a tab for options.html.
  */
 export async function openOptionsPageSafe(
-  section?: 'general' | 'keywords' | 'intervention' | 'whitelist' | 'backup'
+  section?: 'general' | 'keywords' | 'website' | 'intervention' | 'whitelist' | 'backup'
 ): Promise<boolean> {
   if (!isExtensionContextValid()) {
     return false;

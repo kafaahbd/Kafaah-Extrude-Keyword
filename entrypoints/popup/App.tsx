@@ -8,7 +8,13 @@ import { ProtectionModeSelector } from '../../components/protection/ProtectionMo
 import { BrandMark } from '../../components/ui/BrandMark';
 import { ToggleSwitch } from '../../components/ui/ToggleSwitch';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../shared/constants';
-import type { BlockingMode, ExtensionSettings, KeywordEntry } from '../../shared/types';
+import type {
+  BlockingMode,
+  ExtensionSettings,
+  KeywordEntry,
+  WebsiteCategory,
+  WebsiteRuleEntry,
+} from '../../shared/types';
 import { keywordRepository, validateKeywordList } from '../../storage/keyword-repository';
 import {
   isUrlWhitelisted,
@@ -17,22 +23,33 @@ import {
   validateSettings,
 } from '../../storage/settings-repository';
 import { storageService } from '../../storage/storage-service';
+import {
+  validateCategoryList,
+  validateWebsiteRuleList,
+  websiteRepository,
+} from '../../storage/website-repository';
 
 export default function App() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [keywords, setKeywords] = useState<KeywordEntry[]>([]);
+  const [websiteCategories, setWebsiteCategories] = useState<WebsiteCategory[]>([]);
+  const [websiteDomains, setWebsiteDomains] = useState<WebsiteRuleEntry[]>([]);
   const [activeTabUrl, setActiveTabUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loadState = useCallback(async () => {
     try {
-      const [loadedSettings, loadedKeywords, tabInfo] = await Promise.all([
-        settingsRepository.getSettings(),
-        keywordRepository.getAll(),
-        getActiveTabInfo(),
-      ]);
+      const [loadedSettings, loadedKeywords, loadedWebsite, tabInfo] =
+        await Promise.all([
+          settingsRepository.getSettings(),
+          keywordRepository.getAll(),
+          websiteRepository.getAll(),
+          getActiveTabInfo(),
+        ]);
       setSettings(loadedSettings);
       setKeywords(loadedKeywords);
+      setWebsiteCategories(loadedWebsite.categories);
+      setWebsiteDomains(loadedWebsite.domains);
       setActiveTabUrl(tabInfo?.url ?? null);
     } finally {
       setLoading(false);
@@ -49,6 +66,16 @@ export default function App() {
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
         setKeywords(validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]));
       }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_CATEGORIES)) {
+        setWebsiteCategories(
+          validateCategoryList(changes[STORAGE_KEYS.WEBSITE_CATEGORIES])
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_RULES)) {
+        setWebsiteDomains(
+          validateWebsiteRuleList(changes[STORAGE_KEYS.WEBSITE_RULES])
+        );
+      }
     });
 
     return unsubscribe;
@@ -58,6 +85,15 @@ export default function App() {
     () => keywords.filter((item) => item.enabled).length,
     [keywords]
   );
+
+  const activeBlockedDomainsCount = useMemo(() => {
+    const disabledCategories = new Set(
+      websiteCategories.filter((c) => !c.enabled).map((c) => c.id)
+    );
+    return websiteDomains.filter(
+      (d) => d.enabled && (d.categoryId === null || !disabledCategories.has(d.categoryId))
+    ).length;
+  }, [websiteCategories, websiteDomains]);
 
   const activeHost = useMemo(() => {
     if (!activeTabUrl) {
@@ -168,6 +204,39 @@ export default function App() {
             <p className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
               {loading ? '-' : keywords.length}
             </p>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-700">
+              Website Protection
+            </span>
+            <button
+              type="button"
+              onClick={() => void openOptionsPageSafe('website')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600"
+            >
+              Configure
+            </button>
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+            <span className="text-slate-500">Status</span>
+            <span
+              className={`text-right font-medium ${
+                settings.websiteProtectionEnabled ? 'text-teal-700' : 'text-slate-600'
+              }`}
+            >
+              {loading
+                ? '-'
+                : settings.websiteProtectionEnabled
+                  ? 'Enabled'
+                  : 'Disabled'}
+            </span>
+            <span className="text-slate-500">Blocked domains</span>
+            <span className="text-right font-medium text-slate-900 tabular-nums">
+              {loading ? '-' : `${activeBlockedDomainsCount} active`}
+            </span>
           </div>
         </section>
 

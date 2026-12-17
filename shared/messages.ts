@@ -3,17 +3,26 @@ import type {
   InterventionExecutionResult,
   VisualReminderPayload,
 } from '../intervention/intervention-types';
+import type { DiagnosticSnapshot } from './diagnostics';
 import type {
+  BuiltInProtectionStatus,
   DetectionResult,
   ExtensionSettings,
+  ForegroundLockAttempt,
+  ForegroundLockInvalidationReason,
+  ForegroundLockPublicState,
   KeywordEntry,
+  PendingDelayPolicyPatch,
+  PendingProtectionAction,
   SoundAlertType,
   WebsiteDnrSyncStatus,
 } from './types';
 
 export type OptionsSectionId =
   | 'general'
+  | 'built_in'
   | 'keywords'
+  | 'protection_lock'
   | 'website'
   | 'intervention'
   | 'whitelist'
@@ -39,6 +48,14 @@ export type ExtensionMessage =
         url: string;
         documentKey: string;
         triggerAudio: boolean;
+      };
+    }
+  | {
+      type: 'TRIGGER_INTERVENTION_AUDIO';
+      payload: {
+        detection: DetectionResult;
+        action: 'block_page' | 'go_back';
+        documentKey: string;
       };
     }
   | {
@@ -101,6 +118,106 @@ export type ExtensionMessage =
       payload: {
         url: string;
       };
+    }
+  | {
+      type: 'TAB_URL_CHANGED';
+      payload: {
+        url: string;
+      };
+    }
+  | {
+      type: 'GET_CONTENT_DIAGNOSTICS';
+    }
+  | {
+      type: 'GET_BUILT_IN_PROTECTION_STATUS';
+    }
+  | {
+      type: 'GET_PROTECTION_LOCK_STATE';
+    }
+  | {
+      type: 'REQUEST_PROTECTION_TOGGLE';
+      payload: {
+        enabled: boolean;
+      };
+    }
+  | {
+      type: 'REQUEST_REMOVE_CUSTOM_KEYWORD';
+      payload: {
+        keywordId: string;
+      };
+    }
+  | {
+      type: 'REQUEST_UPDATE_CUSTOM_KEYWORD';
+      payload: {
+        keywordId: string;
+        patch: {
+          phrase?: string;
+          category?: string;
+          enabled?: boolean;
+        };
+      };
+    }
+  | {
+      type: 'REQUEST_UPDATE_DELAY_POLICY';
+      payload: PendingDelayPolicyPatch;
+    }
+  | {
+      type: 'CANCEL_PENDING_ACTION';
+      payload: {
+        actionId: string;
+      };
+    }
+  | {
+      type: 'RECONCILE_PENDING_ACTIONS';
+    }
+  | {
+      type: 'GET_FOREGROUND_LOCK_STATE';
+      payload?: {
+        attemptId?: string;
+      };
+    }
+  | {
+      type: 'FOCUS_FOREGROUND_LOCK_TAB';
+      payload?: {
+        attemptId?: string;
+      };
+    }
+  | {
+      type: 'REGISTER_FOREGROUND_LOCK_VIEW';
+      payload: {
+        attemptId: string;
+        pageVisible: boolean;
+        windowHasFocus: boolean;
+      };
+    }
+  | {
+      type: 'FOREGROUND_LOCK_HEARTBEAT';
+      payload: {
+        attemptId: string;
+        pageVisible: boolean;
+        windowHasFocus: boolean;
+      };
+    }
+  | {
+      type: 'FOREGROUND_LOCK_INTERRUPTED';
+      payload: {
+        attemptId: string;
+        reason: ForegroundLockInvalidationReason;
+      };
+    }
+  | {
+      type: 'RETRY_FOREGROUND_LOCK_ATTEMPT';
+      payload: {
+        attemptId: string;
+        pageVisible?: boolean;
+        windowHasFocus?: boolean;
+      };
+    }
+  | {
+      type: 'CANCEL_FOREGROUND_LOCK_ATTEMPT';
+      payload: {
+        attemptId: string;
+      };
     };
 
 export interface MessageSuccessResponse<T = undefined> {
@@ -128,10 +245,32 @@ export interface ProtectionStateResponseData {
   keywords: KeywordEntry[];
 }
 
+export interface ProtectionLockOperationResponseData {
+  appliedImmediately: boolean;
+  pendingCreated: boolean;
+  message?: string;
+  action?: PendingProtectionAction;
+  foregroundAttempt?: ForegroundLockAttempt | null;
+  settings: ExtensionSettings;
+  keywords: KeywordEntry[];
+  pendingActions: PendingProtectionAction[];
+  completedNotifications?: string[];
+}
+
+export interface ForegroundLockStatusResponseData {
+  state: ForegroundLockPublicState;
+  settings: ExtensionSettings;
+  keywords: KeywordEntry[];
+  message?: string;
+  completedNotifications?: string[];
+}
+
 export type ExecuteInterventionResponseData = InterventionExecutionResult;
 export type VisualReminderResponseData = VisualReminderPayload;
 export type SoundStatusResponseData = AudioPlaybackStatus;
 export type WebsiteDnrStatusResponseData = WebsiteDnrSyncStatus;
+export type ContentDiagnosticsResponseData = DiagnosticSnapshot;
+export type BuiltInProtectionStatusResponseData = BuiltInProtectionStatus;
 export interface WebsiteAccessCheckResponseData {
   blocked: boolean;
   hostname?: string;

@@ -5,6 +5,23 @@ export interface ExtractedTextChunk {
   text: string;
 }
 
+export type ScanRoot = Element | ShadowRoot;
+
+export interface TextScanSession {
+  root: ScanRoot;
+  walker: TreeWalker;
+  done: boolean;
+  elementBuffers: Map<Element, string[]>;
+  discoveredShadowRoots: ShadowRoot[];
+  seenShadowRoots: WeakSet<ShadowRoot>;
+}
+
+export interface TextScanStepResult {
+  chunks: ExtractedTextChunk[];
+  discoveredShadowRoots: ShadowRoot[];
+  done: boolean;
+}
+
 const IGNORED_TAGS = new Set([
   'SCRIPT',
   'STYLE',
@@ -57,6 +74,7 @@ const INLINE_TAGS = new Set([
   'DEL',
   'DFN',
   'EM',
+  'FONT',
   'I',
   'INS',
   'KBD',
@@ -74,6 +92,50 @@ const INLINE_TAGS = new Set([
   'VAR',
 ]);
 
+function isHtmlInput(el: Element): el is HTMLInputElement {
+  return typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement;
+}
+
+function isHtmlElement(el: Element): el is HTMLElement {
+  return typeof HTMLElement !== 'undefined' && el instanceof HTMLElement;
+}
+
+function nowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+export function isInlineElement(el: Element): boolean {
+  return INLINE_TAGS.has(el.tagName);
+}
+
+/**
+ * Resolves a node or inline element to its nearest coherent block container
+ * without crossing document/shadow boundaries or merging sibling paragraphs.
+ */
+export function resolveNearestBlockContainer(
+  node: Node,
+  boundary?: ScanRoot | null
+): Element | null {
+  let current: Element | null =
+    node.nodeType === 1 ? (node as Element) : node.parentElement;
+
+  while (current && current !== boundary) {
+    if (!isInlineElement(current)) {
+      return current;
+    }
+    const parent = current.parentElement;
+    if (!parent || parent.tagName === 'HTML') {
+      return current;
+    }
+    current = parent;
+  }
+
+  return current && current.nodeType === 1 ? (current as Element) : null;
+}
+
 /**
  * Determines if an element belongs to extension UI or non-content tags that must never be scanned.
  */
@@ -86,12 +148,12 @@ export function isIgnoredElement(el: Element): boolean {
     return true;
   }
 
-  if (el instanceof HTMLInputElement) {
-    // Never inspect password or hidden inputs during page scanning.
+  if (isHtmlInput(el) || el.tagName === 'INPUT') {
+    // Never inspect input values during page DOM scanning (SearchMonitor handles search inputs).
     return true;
   }
 
-  if (el instanceof HTMLElement && el.isContentEditable) {
+  if ((isHtmlElement(el) && el.isContentEditable) || el.getAttribute('contenteditable') === 'true') {
     return true;
   }
 
@@ -99,8 +161,9 @@ export function isIgnoredElement(el: Element): boolean {
 }
 
 /**
- * Fast visibility check using native Element.checkVisibility when supported,
- * with safe style fallbacks for older engines.
+ * Visibility check using native Element.checkVisibility when supported,
+ * explicitly handling display: contents containers whose CSS box is transparent
+ * while their visible descendants remain rendered.
  */
 export function isElementVisible(el: Element): boolean {
   if (el.hasAttribute('hidden')) {
@@ -122,21 +185,48 @@ export function isElementVisible(el: Element): boolean {
 
   if (typeof maybeCheckVisibility === 'function') {
     try {
-      return maybeCheckVisibility.call(el, {
+      const visible = maybeCheckVisibility.call(el, {
         checkOpacity: true,
         checkVisibilityCSS: true,
       });
+      if (visible) {
+        return true;
+      }
+
+      // checkVisibility() returns false for `display: contents` because it has no layout box,
+      // even when its children are fully visible on screen.
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const computed = window.getComputedStyle(el);
+        if (
+          computed.display === 'contents' &&
+          computed.visibility !== 'hidden' &&
+          computed.opacity !== '0'
+        ) {
+          return true;
+        }
+      }
+      return false;
     } catch {
       // Fallback to computed style inspection below.
     }
   }
 
-  if (el instanceof HTMLElement) {
-    if (el.style.display === 'none' || el.style.visibility === 'hidden') {
+  if (isHtmlElement(el)) {
+    if (
+      el.style.display === 'none' ||
+      el.style.visibility === 'hidden' ||
+      el.style.opacity === '0'
+    ) {
       return false;
     }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
     try {
       const style = window.getComputedStyle(el);
+      if (style.display === 'contents') {
+        return style.visibility !== 'hidden' && style.opacity !== '0';
+      }
       if (
         style.display === 'none' ||
         style.visibility === 'hidden' ||
@@ -153,49 +243,154 @@ export function isElementVisible(el: Element): boolean {
 }
 
 export function extractPageTitle(): string {
-  return typeof document.title === 'string' ? document.title.trim() : '';
+  return typeof document !== 'undefined' && typeof document.title === 'string'
+    ? document.title.trim()
+    : '';
+}
+
+function getOpenShadowRoot(el: Element): ShadowRoot | null {
+  try {
+    const sr = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot;
+    if (sr && sr.mode === 'open') {
+      return sr;
+    }
+  } catch {
+    // Closed or inaccessible shadow root.
+  }
+  return null;
+}
+
+function isScanRootConnected(root: ScanRoot): boolean {
+  if ('isConnected' in root && typeof root.isConnected === 'boolean') {
+    if (!root.isConnected) {
+      return false;
+    }
+  }
+  if (root.nodeType === 1) {
+    const el = root as Element;
+    return !isIgnoredElement(el) && isElementVisible(el);
+  }
+  // ShadowRoot (nodeType === 11): ensure host is visible and not extension UI.
+  const host = (root as ShadowRoot).host;
+  if (host) {
+    return !isIgnoredElement(host) && isElementVisible(host);
+  }
+  return true;
 }
 
 /**
- * Extracts visible text chunks from a root subtree using TreeWalker while rejecting
- * hidden subtrees, scripts, styles, password inputs, and extension-owned UI.
+ * Creates a resumable TreeWalker session for incremental, non-truncating DOM extraction.
  */
-export function extractVisibleTextChunks(
-  root: Element,
-  maxChunks = 500
-): ExtractedTextChunk[] {
-  if (!root || !root.isConnected || isIgnoredElement(root) || !isElementVisible(root)) {
-    return [];
+export function createTextScanSession(root: ScanRoot): TextScanSession | null {
+  if (!root || !isScanRootConnected(root)) {
+    return null;
   }
 
-  const chunks: ExtractedTextChunk[] = [];
-  const elementBuffers = new Map<Element, string[]>();
+  const doc = root.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createTreeWalker !== 'function') {
+    return null;
+  }
 
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+  const seenShadowRoots = new WeakSet<ShadowRoot>();
+  const discoveredShadowRoots: ShadowRoot[] = [];
+
+  if (root.nodeType === 1) {
+    const initialSr = getOpenShadowRoot(root as Element);
+    if (initialSr) {
+      seenShadowRoots.add(initialSr);
+      discoveredShadowRoots.push(initialSr);
+    }
+  }
+
+  const showElement = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const showText = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+  const filterAccept = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_ACCEPT : 1;
+  const filterReject = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_REJECT : 2;
+  const filterSkip = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_SKIP : 3;
+
+  const walker = doc.createTreeWalker(root, showElement | showText, {
     acceptNode(node) {
-      if (node.nodeType === Node.ELEMENT_NODE) {
+      if (node.nodeType === 1) {
         const el = node as Element;
         if (isIgnoredElement(el) || !isElementVisible(el)) {
-          return NodeFilter.FILTER_REJECT;
+          return filterReject;
         }
-        return NodeFilter.FILTER_SKIP;
+        const openSr = getOpenShadowRoot(el);
+        if (openSr && !seenShadowRoots.has(openSr)) {
+          seenShadowRoots.add(openSr);
+          discoveredShadowRoots.push(openSr);
+        }
+        return filterSkip;
       }
 
-      if (node.nodeType === Node.TEXT_NODE) {
+      if (node.nodeType === 3) {
         const value = node.nodeValue;
         if (!value || value.trim().length === 0) {
-          return NodeFilter.FILTER_REJECT;
+          return filterReject;
         }
-        return NodeFilter.FILTER_ACCEPT;
+        return filterAccept;
       }
 
-      return NodeFilter.FILTER_SKIP;
+      return filterSkip;
     },
   });
 
-  let currentNode: Node | null;
-  while ((currentNode = walker.nextNode()) !== null) {
-    if (currentNode.nodeType !== Node.TEXT_NODE) {
+  return {
+    root,
+    walker,
+    done: false,
+    elementBuffers: new Map<Element, string[]>(),
+    discoveredShadowRoots,
+    seenShadowRoots,
+  };
+}
+
+function isAncestorOfNode(candidate: Element, target: Node | null): boolean {
+  let current: Node | null = target;
+  while (current) {
+    if (current === candidate) {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+/**
+ * Advances an active TextScanSession by up to `maxChunks` blocks or `maxDurationMs`
+ * without splitting in-progress block containers or truncating the document.
+ */
+export function stepTextScanSession(
+  session: TextScanSession,
+  options: { maxChunks?: number; maxDurationMs?: number } = {}
+): TextScanStepResult {
+  const maxChunks = options.maxChunks ?? 250;
+  const maxDurationMs = options.maxDurationMs ?? 12;
+
+  if (session.done) {
+    const shadowRoots = session.discoveredShadowRoots.splice(0);
+    return { chunks: [], discoveredShadowRoots: shadowRoots, done: true };
+  }
+
+  const startedAt = nowMs();
+  let currentNode: Node | null = null;
+  let reachedEnd = false;
+
+  while (true) {
+    if (
+      session.elementBuffers.size >= maxChunks ||
+      (session.elementBuffers.size > 0 && nowMs() - startedAt >= maxDurationMs)
+    ) {
+      break;
+    }
+
+    currentNode = session.walker.nextNode();
+    if (currentNode === null) {
+      reachedEnd = true;
+      break;
+    }
+
+    if (currentNode.nodeType !== 3) {
       continue;
     }
 
@@ -204,16 +399,15 @@ export function extractVisibleTextChunks(
       continue;
     }
 
-    // Group inline child text under its nearest semantic block container so multi-word
-    // phrases split across <strong>/<a>/<span> tags are still evaluated cleanly.
-    const blockOwner = findNearestBlockContainer(parent, root);
-    let buffer = elementBuffers.get(blockOwner);
+    const blockOwner = findNearestBlockContainer(parent, session.root);
+    if (!blockOwner) {
+      continue;
+    }
+
+    let buffer = session.elementBuffers.get(blockOwner);
     if (!buffer) {
-      if (elementBuffers.size >= maxChunks) {
-        break;
-      }
       buffer = [];
-      elementBuffers.set(blockOwner, buffer);
+      session.elementBuffers.set(blockOwner, buffer);
     }
 
     const text = currentNode.nodeValue?.trim();
@@ -222,10 +416,106 @@ export function extractVisibleTextChunks(
     }
   }
 
-  for (const [element, parts] of elementBuffers.entries()) {
-    const combined = parts.join(' ').trim();
-    if (combined.length > 0) {
-      chunks.push({ element, text: combined });
+  const chunks: ExtractedTextChunk[] = [];
+  if (reachedEnd) {
+    session.done = true;
+    for (const [element, parts] of session.elementBuffers.entries()) {
+      const combined = parts.join(' ').trim();
+      if (combined.length > 0) {
+        chunks.push({ element, text: combined });
+      }
+    }
+    session.elementBuffers.clear();
+  } else {
+    // Only yield completed block containers that cannot receive additional inline text nodes.
+    const anchor = session.walker.currentNode ?? currentNode;
+    for (const [element, parts] of session.elementBuffers.entries()) {
+      if (element === (session.root as Node) || isAncestorOfNode(element, anchor)) {
+        continue;
+      }
+      session.elementBuffers.delete(element);
+      const combined = parts.join(' ').trim();
+      if (combined.length > 0) {
+        chunks.push({ element, text: combined });
+      }
+    }
+
+    // Safety guarantee: if all buffered blocks were open ancestors (e.g., giant single wrapper),
+    // continue finishing the walker rather than returning empty non-done progress.
+    if (chunks.length === 0 && session.elementBuffers.size >= maxChunks) {
+      while ((currentNode = session.walker.nextNode()) !== null) {
+        if (currentNode.nodeType !== 3 || !currentNode.parentElement) {
+          continue;
+        }
+        const blockOwner = findNearestBlockContainer(currentNode.parentElement, session.root);
+        if (!blockOwner) {
+          continue;
+        }
+        let buffer = session.elementBuffers.get(blockOwner);
+        if (!buffer) {
+          buffer = [];
+          session.elementBuffers.set(blockOwner, buffer);
+        }
+        const text = currentNode.nodeValue?.trim();
+        if (text) {
+          buffer.push(text);
+        }
+      }
+      session.done = true;
+      for (const [element, parts] of session.elementBuffers.entries()) {
+        const combined = parts.join(' ').trim();
+        if (combined.length > 0) {
+          chunks.push({ element, text: combined });
+        }
+      }
+      session.elementBuffers.clear();
+    }
+  }
+
+  const discoveredShadowRoots = session.discoveredShadowRoots.splice(0);
+  return {
+    chunks,
+    discoveredShadowRoots,
+    done: session.done,
+  };
+}
+
+/**
+ * Extracts visible text chunks from a root subtree using TreeWalker while rejecting
+ * hidden subtrees, scripts, styles, password inputs, and extension-owned UI.
+ */
+export function extractVisibleTextChunks(
+  root: ScanRoot,
+  maxChunks = 500
+): ExtractedTextChunk[] {
+  const session = createTextScanSession(root);
+  if (!session) {
+    return [];
+  }
+
+  if (!Number.isFinite(maxChunks)) {
+    const allChunks: ExtractedTextChunk[] = [];
+    while (!session.done) {
+      const step = stepTextScanSession(session, {
+        maxChunks: 500,
+        maxDurationMs: Number.POSITIVE_INFINITY,
+      });
+      allChunks.push(...step.chunks);
+    }
+    return allChunks;
+  }
+
+  const chunks: ExtractedTextChunk[] = [];
+  while (!session.done && chunks.length < maxChunks) {
+    const step = stepTextScanSession(session, {
+      maxChunks: Math.max(1, maxChunks - chunks.length),
+      maxDurationMs: Number.POSITIVE_INFINITY,
+    });
+    for (const chunk of step.chunks) {
+      chunks.push(chunk);
+      if (chunks.length >= maxChunks) {
+        return chunks;
+      }
     }
   }
 
@@ -270,13 +560,18 @@ export function getPrioritizedContentRoots(doc: Document): Element[] {
   return prioritized;
 }
 
-function findNearestBlockContainer(el: Element, boundary: Element): Element {
+function findNearestBlockContainer(el: Element, boundary: ScanRoot): Element | null {
   let current: Element | null = el;
-  while (current && current !== boundary) {
-    if (!INLINE_TAGS.has(current.tagName)) {
+  while (current && current !== (boundary as Node)) {
+    if (!isInlineElement(current)) {
       return current;
     }
     current = current.parentElement;
   }
-  return boundary;
+  if (boundary.nodeType === 1) {
+    return boundary as Element;
+  }
+  // When boundary is a ShadowRoot and the text node is inside an inline child directly
+  // under the ShadowRoot, fall back to the top inline element inside the shadow tree.
+  return el;
 }

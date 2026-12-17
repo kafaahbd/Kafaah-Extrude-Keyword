@@ -2,6 +2,7 @@ import { browser } from 'wxt/browser';
 import { detectionController } from '../background/detection-controller';
 import { registerBackgroundMessageHandler } from '../background/message-handler';
 import { websiteProtectionController } from '../background/website-protection-controller';
+import { protectionLockController } from '../protection-lock/protection-lock-controller';
 
 export default defineBackground({
   main() {
@@ -10,15 +11,66 @@ export default defineBackground({
 
     const boot = async () => {
       await detectionController.initializeStorage();
+      await protectionLockController.initialize();
       await websiteProtectionController.initialize();
     };
+
+    browser.alarms?.onAlarm?.addListener((alarm) => {
+      if (alarm && typeof alarm.name === 'string') {
+        void protectionLockController.handleAlarmFired(alarm.name);
+      }
+    });
 
     browser.runtime.onInstalled.addListener(() => {
       void boot();
     });
 
     browser.runtime.onStartup?.addListener(() => {
-      void boot();
+      void protectionLockController.handleBrowserStartup().then(() => boot());
+    });
+
+    browser.tabs?.onActivated?.addListener((activeInfo) => {
+      void protectionLockController.handleTabActivated({
+        tabId: activeInfo.tabId,
+        windowId: activeInfo.windowId,
+      });
+    });
+
+    browser.tabs?.onRemoved?.addListener((tabId) => {
+      void protectionLockController.handleTabRemoved(tabId);
+    });
+
+    const windowsApi = (
+      browser as unknown as {
+        windows?: {
+          onFocusChanged?: {
+            addListener?: (cb: (windowId: number) => void) => void;
+          };
+        };
+      }
+    )?.windows;
+    windowsApi?.onFocusChanged?.addListener?.((windowId) => {
+      void protectionLockController.handleWindowFocusChanged(windowId);
+    });
+
+    browser.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+      void protectionLockController.handleTabUpdated(tabId, {
+        url: typeof changeInfo.url === 'string' ? changeInfo.url : undefined,
+      });
+
+      if (
+        typeof changeInfo.url === 'string' &&
+        /^https?:\/\//i.test(changeInfo.url)
+      ) {
+        void browser.tabs
+          .sendMessage(tabId, {
+            type: 'TAB_URL_CHANGED',
+            payload: { url: changeInfo.url },
+          })
+          .catch(() => {
+            // Tab may not have content script injected yet.
+          });
+      }
     });
 
     void boot();

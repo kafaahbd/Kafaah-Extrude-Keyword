@@ -17,8 +17,8 @@ export default defineConfig({
         'A privacy-focused browser protection extension with keyword, website, and content protection features.',
       version: '0.3.0',
       permissions: isFirefox
-        ? ['storage', 'tabs', 'declarativeNetRequest']
-        : ['storage', 'tabs', 'offscreen', 'declarativeNetRequest'],
+        ? ['storage', 'tabs', 'alarms', 'declarativeNetRequest']
+        : ['storage', 'tabs', 'alarms', 'offscreen', 'declarativeNetRequest'],
       host_permissions: ['http://*/*', 'https://*/*'],
       web_accessible_resources: isFirefox
         ? (['blocked.html'] as unknown as Array<{ resources: string[]; matches: string[] }>)

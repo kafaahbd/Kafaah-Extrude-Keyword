@@ -14,6 +14,8 @@ export type MatchRule =
 
 export type RecommendedAction = 'block_page' | 'go_back' | 'allow';
 
+export type RuleSource = 'custom' | 'built_in';
+
 export type VisualReminderType = 'none' | 'image' | 'quran' | 'image_and_quran';
 
 export type SoundAlertType = 'none' | 'beep' | 'siren' | 'custom';
@@ -29,6 +31,112 @@ export interface InterventionSettings {
   soundVolume: number;
   soundDuration: number;
   cooldownSeconds: number;
+}
+
+export interface ProtectionLockSettings {
+  enabled: boolean;
+  deactivationDelayMinutes: number;
+  keywordRemovalDelayMinutes: number;
+  maxDelayMinutes: number;
+}
+
+export type PendingProtectionActionType =
+  | 'disable_protection'
+  | 'remove_custom_keyword'
+  | 'disable_custom_keyword'
+  | 'weaken_custom_keyword'
+  | 'change_delay_policy';
+
+export type PendingProtectionActionStatus =
+  | 'pending'
+  | 'completed'
+  | 'cancelled';
+
+export interface PendingKeywordPatch {
+  nextPhrase: string;
+  nextCategory?: string;
+}
+
+export interface PendingDelayPolicyPatch {
+  enabled: boolean;
+  deactivationDelayMinutes: number;
+  keywordRemovalDelayMinutes: number;
+  maxDelayMinutes: number;
+}
+
+export interface PendingProtectionAction {
+  id: string;
+  type: PendingProtectionActionType;
+  targetId?: string;
+  targetLabel?: string;
+  keywordPatch?: PendingKeywordPatch;
+  delayPolicyPatch?: PendingDelayPolicyPatch;
+  createdAt: number;
+  dueAt: number;
+  status: PendingProtectionActionStatus;
+  completedAt?: number;
+  cancelledAt?: number;
+}
+
+export type ForegroundLockAttemptStatus =
+  | 'active'
+  | 'completed'
+  | 'invalidated'
+  | 'cancelled'
+  | 'superseded';
+
+export type ForegroundLockInvalidationReason =
+  | 'tab_switched'
+  | 'window_unfocused'
+  | 'page_hidden'
+  | 'window_blurred'
+  | 'tab_closed'
+  | 'tab_navigated'
+  | 'heartbeat_stale'
+  | 'browser_startup'
+  | 'session_invalidated'
+  | 'page_unloaded'
+  | 'clock_anomaly';
+
+export interface ForegroundLockAttempt {
+  attemptId: string;
+  actionType: PendingProtectionActionType;
+  targetId?: string;
+  targetLabel?: string;
+  keywordPatch?: PendingKeywordPatch;
+  delayPolicyPatch?: PendingDelayPolicyPatch;
+  requiredDurationMs: number;
+  verifiedElapsedMs: number;
+  status: ForegroundLockAttemptStatus;
+  invalidationReason?: ForegroundLockInvalidationReason;
+  tabId?: number;
+  windowId?: number;
+  lockUrl?: string;
+  browserSessionToken?: string;
+  runtimeBootId?: string;
+  createdAt: number;
+  foregroundStartedAt: number | null;
+  lastHeartbeatAt: number | null;
+  lastHeartbeatPerfMs: number | null;
+  completedAt?: number;
+  invalidatedAt?: number;
+  cancelledAt?: number;
+}
+
+export interface ForegroundLockPublicState {
+  attempt: ForegroundLockAttempt | null;
+  protectionEnabled: boolean;
+  remainingMs: number;
+  isCountingDown: boolean;
+}
+
+export interface BuiltInProtectionStatus {
+  active: boolean;
+  packEnabled: boolean;
+  readOnly: true;
+  version: string;
+  categoryLabels: string[];
+  description: string;
 }
 
 export interface MediaAsset {
@@ -67,8 +175,10 @@ export interface ExtensionSettings {
   pageProtectionEnabled: boolean;
   websiteProtectionEnabled: boolean;
   defaultBlockingMode: BlockingMode;
+  diagnosticsEnabled: boolean;
   whitelist: string[];
   intervention: InterventionSettings;
+  protectionLock: ProtectionLockSettings;
 }
 
 export interface DetectionResult {
@@ -81,6 +191,7 @@ export interface DetectionResult {
   detectionSource: DetectionSource;
   matchRule: MatchRule;
   recommendedAction: RecommendedAction;
+  ruleSource?: RuleSource;
   timestamp: number;
 }
 

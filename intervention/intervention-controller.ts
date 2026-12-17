@@ -65,7 +65,29 @@ export class InterventionController {
           reason: shouldTriggerAudio ? 'skipped' : 'duplicate_suppressed',
         });
 
-    const [visual, audio] = await Promise.all([visualPromise, audioPromise]);
+    const [visualOutcome, audioOutcome] = await Promise.allSettled([
+      visualPromise,
+      audioPromise,
+    ]);
+
+    const visual =
+      visualOutcome.status === 'fulfilled'
+        ? visualOutcome.value
+        : this.createEmptyVisualPayload(interventionSettings);
+
+    const audio: AudioPlaybackStatus =
+      audioOutcome.status === 'fulfilled'
+        ? audioOutcome.value
+        : {
+            started: false,
+            playing: false,
+            blockedByAutoplay: false,
+            soundEnabled:
+              interventionSettings.soundEnabled &&
+              interventionSettings.soundType !== 'none',
+            soundType: interventionSettings.soundType,
+            reason: 'audio_error',
+          };
 
     if (audio.started) {
       const state = this.documentStates.get(input.documentKey);
@@ -79,6 +101,48 @@ export class InterventionController {
       visual,
       audio,
     };
+  }
+
+  async executeAudioOnly(input: {
+    detection: DetectionResult;
+    action: 'block_page' | 'go_back';
+    documentKey: string;
+  }): Promise<AudioPlaybackStatus> {
+    const settings = await settingsRepository.getSettings();
+    const interventionSettings = settings.intervention;
+
+    const existing = this.documentStates.get(input.documentKey);
+    const isDuplicateEvent =
+      existing?.lastDetectionId === input.detection.detectionId;
+
+    this.recordDocumentState(input.documentKey, {
+      lastDetectionId: input.detection.detectionId,
+      intervenedAt: Date.now(),
+      audioTriggered: existing?.audioTriggered ?? false,
+    });
+
+    if (isDuplicateEvent || existing?.audioTriggered) {
+      return {
+        started: false,
+        playing: false,
+        blockedByAutoplay: false,
+        soundEnabled:
+          interventionSettings.soundEnabled &&
+          interventionSettings.soundType !== 'none',
+        soundType: interventionSettings.soundType,
+        reason: 'duplicate_suppressed',
+      };
+    }
+
+    const audio = await this.triggerAudioSafe(interventionSettings);
+    if (audio.started) {
+      const state = this.documentStates.get(input.documentKey);
+      if (state) {
+        state.audioTriggered = true;
+      }
+    }
+
+    return audio;
   }
 
   async getVisualReminder(): Promise<VisualReminderPayload> {

@@ -1,4 +1,5 @@
 import { logDevWarning } from '../browser/browser-adapter';
+import { pendingActionRepository } from '../protection-lock/pending-action-repository';
 import type { ProtectionStateResponseData } from '../shared/messages';
 import type { DetectionResult } from '../shared/types';
 import { ayahRepository } from '../storage/ayah-repository';
@@ -12,6 +13,7 @@ export class DetectionController {
         settingsRepository.ensureInitialized(),
         keywordRepository.ensureInitialized(),
         ayahRepository.ensureInitialized(),
+        pendingActionRepository.ensureInitialized(),
       ]);
     } catch (error) {
       logDevWarning(

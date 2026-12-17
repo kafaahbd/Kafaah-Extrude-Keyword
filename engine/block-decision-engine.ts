@@ -176,6 +176,31 @@ export class BlockDecisionEngine {
   }
 
   /**
+   * Clears blocked state when overlay mounting failed so subsequent detections can retry.
+   */
+  markMountFailed(documentKey: string): void {
+    const state = this.documentStates.get(documentKey);
+    if (!state) {
+      return;
+    }
+    state.blocked = false;
+    state.lastDetectionId = null;
+  }
+
+  /**
+   * Allows re-establishment of protection when an active overlay host is removed unexpectedly,
+   * while preserving Go Back loop-prevention history.
+   */
+  markOverlayDetached(documentKey: string): void {
+    const state = this.documentStates.get(documentKey);
+    if (!state) {
+      return;
+    }
+    state.blocked = false;
+    state.lastDetectionId = null;
+  }
+
+  /**
    * Checks whether a document is already in a blocked state.
    */
   isDocumentBlocked(documentKey: string): boolean {

@@ -1,6 +1,8 @@
 import { validateInterventionSettings } from '../intervention/intervention-validator';
+import { validateProtectionLockSettings } from '../protection-lock/protection-lock-validator';
 import {
   DEFAULT_INTERVENTION_SETTINGS,
+  DEFAULT_PROTECTION_LOCK_SETTINGS,
   DEFAULT_SETTINGS,
   LIMITS,
   STORAGE_KEYS,
@@ -104,6 +106,7 @@ export function validateSettings(raw: unknown): ExtensionSettings {
     return {
       ...DEFAULT_SETTINGS,
       intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+      protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
     };
   }
 
@@ -144,8 +147,13 @@ export function validateSettings(raw: unknown): ExtensionSettings {
     defaultBlockingMode: isValidBlockingMode(record.defaultBlockingMode)
       ? record.defaultBlockingMode
       : DEFAULT_SETTINGS.defaultBlockingMode,
+    diagnosticsEnabled:
+      typeof record.diagnosticsEnabled === 'boolean'
+        ? record.diagnosticsEnabled
+        : DEFAULT_SETTINGS.diagnosticsEnabled,
     whitelist: Array.from(whitelistSet),
     intervention: validateInterventionSettings(record.intervention),
+    protectionLock: validateProtectionLockSettings(record.protectionLock),
   };
 }
 
@@ -161,6 +169,7 @@ class SettingsRepository {
       const initial: ExtensionSettings = {
         ...DEFAULT_SETTINGS,
         intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+        protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
       };
       await storageService.set(STORAGE_KEYS.SETTINGS, initial);
       return initial;
@@ -179,6 +188,9 @@ class SettingsRepository {
       intervention: partial.intervention
         ? { ...current.intervention, ...partial.intervention }
         : current.intervention,
+      protectionLock: partial.protectionLock
+        ? { ...current.protectionLock, ...partial.protectionLock }
+        : current.protectionLock,
     });
     await storageService.set(STORAGE_KEYS.SETTINGS, merged);
     return merged;
@@ -248,6 +260,7 @@ class SettingsRepository {
     const resetValue: ExtensionSettings = {
       ...DEFAULT_SETTINGS,
       intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+      protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
     };
     await storageService.set(STORAGE_KEYS.SETTINGS, resetValue);
     return resetValue;

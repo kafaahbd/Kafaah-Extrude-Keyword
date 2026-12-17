@@ -1,3 +1,4 @@
+import { interventionController } from '../intervention/intervention-controller';
 import { logDevWarning, navigateTabBack } from '../browser/browser-adapter';
 import { LIMITS } from '../shared/constants';
 import type { GoBackResponseData } from '../shared/messages';
@@ -39,6 +40,8 @@ export class NavigationController {
     }
 
     this.recordAttempt(tabId, { documentKey, timestamp: now });
+
+    await interventionController.stopSound();
 
     const navResult = await navigateTabBack(tabId);
     if (!navResult.success) {

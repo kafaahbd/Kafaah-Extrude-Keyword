@@ -1,4 +1,4 @@
-import { normalizeText } from '../engine/text-normalizer';
+import { normalizeText, tokenizeWords } from '../engine/text-normalizer';
 import {
   APP_VERSION,
   LIMITS,
@@ -6,6 +6,59 @@ import {
 } from '../shared/constants';
 import type { KeywordDatabaseExport, KeywordEntry } from '../shared/types';
 import { storageService } from './storage-service';
+
+export interface KeywordPrefixOverlapWarning {
+  shorterEntryId: string;
+  shorterPhrase: string;
+  longerPhrase: string;
+}
+
+/**
+ * Pure non-destructive diagnostic helper that detects when an enabled shorter keyword
+ * entry is a strict contiguous word-prefix of another custom phrase in the database.
+ * Never mutates, deletes, or merges existing records.
+ */
+export function findShorterPrefixOverlapWarnings(
+  keywords: KeywordEntry[]
+): KeywordPrefixOverlapWarning[] {
+  const tokenized = keywords.map((entry) => ({
+    entry,
+    tokens: tokenizeWords(normalizeText(entry.phrase)).map((t) => t.value),
+  }));
+
+  const warnings: KeywordPrefixOverlapWarning[] = [];
+  for (const shorter of tokenized) {
+    if (!shorter.entry.enabled || shorter.tokens.length === 0) {
+      continue;
+    }
+
+    const matchingLonger = tokenized.find((candidate) => {
+      if (
+        candidate.entry.id === shorter.entry.id ||
+        !candidate.entry.enabled ||
+        candidate.tokens.length <= shorter.tokens.length
+      ) {
+        return false;
+      }
+      for (let i = 0; i < shorter.tokens.length; i += 1) {
+        if (candidate.tokens[i] !== shorter.tokens[i]) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (matchingLonger) {
+      warnings.push({
+        shorterEntryId: shorter.entry.id,
+        shorterPhrase: shorter.entry.phrase,
+        longerPhrase: matchingLonger.entry.phrase,
+      });
+    }
+  }
+
+  return warnings;
+}
 
 export interface KeywordMutationResult {
   ok: boolean;

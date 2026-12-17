@@ -1,5 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { BookKey, SlidersHorizontal } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookKey,
+  Clock,
+  ShieldCheck,
+  SlidersHorizontal,
+  XCircle,
+} from 'lucide-react';
+import { browser } from 'wxt/browser';
 import {
   getActiveTabInfo,
   openOptionsPageSafe,
@@ -7,11 +14,32 @@ import {
 import { ProtectionModeSelector } from '../../components/protection/ProtectionModeSelector';
 import { BrandMark } from '../../components/ui/BrandMark';
 import { ToggleSwitch } from '../../components/ui/ToggleSwitch';
+import {
+  formatRemainingDurationMs,
+  formatRemainingTime,
+} from '../../protection-lock/countdown-format';
+import { foregroundLockRepository } from '../../protection-lock/foreground-lock-repository';
+import {
+  pendingActionRepository,
+} from '../../protection-lock/pending-action-repository';
+import {
+  validatePendingProtectionActionList,
+  validateStoredForegroundLockState,
+} from '../../protection-lock/protection-lock-validator';
+import { protectionLockController } from '../../protection-lock/protection-lock-controller';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../shared/constants';
+import type {
+  ExtensionMessage,
+  ForegroundLockStatusResponseData,
+  MessageResponse,
+  ProtectionLockOperationResponseData,
+} from '../../shared/messages';
 import type {
   BlockingMode,
   ExtensionSettings,
+  ForegroundLockAttempt,
   KeywordEntry,
+  PendingProtectionAction,
   WebsiteCategory,
   WebsiteRuleEntry,
 } from '../../shared/types';
@@ -32,29 +60,159 @@ import {
 export default function App() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [keywords, setKeywords] = useState<KeywordEntry[]>([]);
+  const [pendingActions, setPendingActions] = useState<PendingProtectionAction[]>([]);
+  const [foregroundAttempt, setForegroundAttempt] = useState<ForegroundLockAttempt | null>(
+    null
+  );
   const [websiteCategories, setWebsiteCategories] = useState<WebsiteCategory[]>([]);
   const [websiteDomains, setWebsiteDomains] = useState<WebsiteRuleEntry[]>([]);
   const [activeTabUrl, setActiveTabUrl] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const reconcilingRef = useRef(false);
+
+  const applyLockData = useCallback((data: ProtectionLockOperationResponseData) => {
+    setSettings(data.settings);
+    setKeywords(data.keywords);
+    setPendingActions(data.pendingActions);
+    if (data.foregroundAttempt !== undefined) {
+      setForegroundAttempt(data.foregroundAttempt);
+    }
+    const firstNote = data.completedNotifications?.[0];
+    if (firstNote) {
+      setStatusNote(firstNote);
+    }
+  }, []);
+
+  const sendLockCommand = useCallback(
+    async (
+      message: Extract<
+        ExtensionMessage,
+        {
+          type:
+            | 'REQUEST_PROTECTION_TOGGLE'
+            | 'CANCEL_PENDING_ACTION'
+            | 'RECONCILE_PENDING_ACTIONS';
+        }
+      >
+    ) => {
+      try {
+        const res = (await browser.runtime.sendMessage(
+          message
+        )) as MessageResponse<ProtectionLockOperationResponseData> | undefined;
+        if (res?.ok) {
+          applyLockData(res.data);
+          return res.data;
+        }
+      } catch {
+        // Fallback if background is unavailable.
+      }
+
+      const fallback = await (async () => {
+        switch (message.type) {
+          case 'REQUEST_PROTECTION_TOGGLE':
+            return protectionLockController.requestProtectionToggle(
+              message.payload.enabled
+            );
+          case 'CANCEL_PENDING_ACTION':
+            return protectionLockController.cancelPendingAction(
+              message.payload.actionId
+            );
+          case 'RECONCILE_PENDING_ACTIONS':
+            return protectionLockController.reconcileDueActions();
+        }
+      })();
+
+      if (fallback.ok) {
+        const data: ProtectionLockOperationResponseData = {
+          appliedImmediately: fallback.appliedImmediately,
+          pendingCreated: fallback.pendingCreated,
+          message: fallback.message,
+          action: fallback.action,
+          foregroundAttempt: fallback.foregroundAttempt,
+          settings: fallback.settings,
+          keywords: fallback.keywords,
+          pendingActions: fallback.pendingActions,
+          completedNotifications: fallback.completedNotifications,
+        };
+        applyLockData(data);
+        return data;
+      }
+      return null;
+    },
+    [applyLockData]
+  );
+
+  const handleOpenForegroundLockTab = useCallback(async (attemptId?: string) => {
+    try {
+      await browser.runtime.sendMessage({
+        type: 'FOCUS_FOREGROUND_LOCK_TAB',
+        payload: attemptId ? { attemptId } : undefined,
+      });
+    } catch {
+      await protectionLockController.focusForegroundLockTab(attemptId);
+    }
+  }, []);
+
+  const handleRetryForegroundAttempt = useCallback(async (attemptId: string) => {
+    try {
+      const res = (await browser.runtime.sendMessage({
+        type: 'RETRY_FOREGROUND_LOCK_ATTEMPT',
+        payload: { attemptId },
+      })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
+      if (res?.ok) {
+        setForegroundAttempt(res.data.state.attempt);
+      }
+    } catch {
+      const res = await protectionLockController.retryForegroundAttempt({ attemptId });
+      if (res.ok) {
+        setForegroundAttempt(res.state.attempt);
+      }
+    }
+  }, []);
+
+  const reconcilePending = useCallback(async () => {
+    if (reconcilingRef.current) {
+      return;
+    }
+    reconcilingRef.current = true;
+    try {
+      await sendLockCommand({ type: 'RECONCILE_PENDING_ACTIONS' });
+    } finally {
+      reconcilingRef.current = false;
+    }
+  }, [sendLockCommand]);
 
   const loadState = useCallback(async () => {
     try {
-      const [loadedSettings, loadedKeywords, loadedWebsite, tabInfo] =
-        await Promise.all([
-          settingsRepository.getSettings(),
-          keywordRepository.getAll(),
-          websiteRepository.getAll(),
-          getActiveTabInfo(),
-        ]);
+      const [
+        loadedSettings,
+        loadedKeywords,
+        loadedPending,
+        loadedForeground,
+        loadedWebsite,
+        tabInfo,
+      ] = await Promise.all([
+        settingsRepository.getSettings(),
+        keywordRepository.getAll(),
+        pendingActionRepository.getAll(),
+        foregroundLockRepository.getState(),
+        websiteRepository.getAll(),
+        getActiveTabInfo(),
+      ]);
       setSettings(loadedSettings);
       setKeywords(loadedKeywords);
+      setPendingActions(loadedPending);
+      setForegroundAttempt(loadedForeground.activeAttempt);
       setWebsiteCategories(loadedWebsite.categories);
       setWebsiteDomains(loadedWebsite.domains);
       setActiveTabUrl(tabInfo?.url ?? null);
+      await reconcilePending();
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [reconcilePending]);
 
   useEffect(() => {
     void loadState();
@@ -65,6 +223,29 @@ export default function App() {
       }
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
         setKeywords(validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]));
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(
+          changes,
+          STORAGE_KEYS.PENDING_PROTECTION_ACTIONS
+        )
+      ) {
+        setPendingActions(
+          validatePendingProtectionActionList(
+            changes[STORAGE_KEYS.PENDING_PROTECTION_ACTIONS]
+          )
+        );
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(
+          changes,
+          STORAGE_KEYS.FOREGROUND_LOCK_ATTEMPT
+        )
+      ) {
+        const fgState = validateStoredForegroundLockState(
+          changes[STORAGE_KEYS.FOREGROUND_LOCK_ATTEMPT]
+        );
+        setForegroundAttempt(fgState.activeAttempt);
       }
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.WEBSITE_CATEGORIES)) {
         setWebsiteCategories(
@@ -80,6 +261,47 @@ export default function App() {
 
     return unsubscribe;
   }, [loadState]);
+
+  const activePendingActions = useMemo(
+    () => pendingActions.filter((action) => action.status === 'pending'),
+    [pendingActions]
+  );
+
+  const pendingDisableAction = useMemo(
+    () =>
+      activePendingActions.find(
+        (action) => action.type === 'disable_protection'
+      ) ?? null,
+    [activePendingActions]
+  );
+
+  const activeForegroundRequest = useMemo(
+    () =>
+      foregroundAttempt &&
+      (foregroundAttempt.status === 'active' ||
+        foregroundAttempt.status === 'invalidated')
+        ? foregroundAttempt
+        : null,
+    [foregroundAttempt]
+  );
+
+  useEffect(() => {
+    if (activePendingActions.length === 0) {
+      return;
+    }
+
+    const tick = () => {
+      const now = Date.now();
+      setNowMs(now);
+      if (activePendingActions.some((action) => now >= action.dueAt)) {
+        void reconcilePending();
+      }
+    };
+
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [activePendingActions, reconcilePending]);
 
   const enabledKeywordsCount = useMemo(
     () => keywords.filter((item) => item.enabled).length,
@@ -110,10 +332,25 @@ export default function App() {
   }, [activeTabUrl, settings.whitelist]);
 
   const handleToggleProtection = async (enabled: boolean) => {
-    const updated = await settingsRepository.updateSettings({
-      protectionEnabled: enabled,
+    setStatusNote(null);
+    const data = await sendLockCommand({
+      type: 'REQUEST_PROTECTION_TOGGLE',
+      payload: { enabled },
     });
-    setSettings(updated);
+    if (data?.message) {
+      setStatusNote(data.message);
+    }
+  };
+
+  const handleCancelPendingDisable = async (actionId: string) => {
+    setStatusNote(null);
+    const data = await sendLockCommand({
+      type: 'CANCEL_PENDING_ACTION',
+      payload: { actionId },
+    });
+    if (data?.message) {
+      setStatusNote(data.message);
+    }
   };
 
   const handleChangeBlockingMode = async (mode: BlockingMode) => {
@@ -176,6 +413,119 @@ export default function App() {
               ariaLabel="Toggle keyword protection"
             />
           </div>
+
+          {!loading && (
+            <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 text-slate-600">
+                <ShieldCheck
+                  className={`h-3.5 w-3.5 ${
+                    settings.protectionEnabled ? 'text-teal-700' : 'text-slate-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  Built-in Adult Protection:{' '}
+                  <strong
+                    className={
+                      settings.protectionEnabled
+                        ? 'font-semibold text-teal-700'
+                        : 'font-semibold text-slate-600'
+                    }
+                  >
+                    {settings.protectionEnabled ? 'Active' : 'Paused'}
+                  </strong>
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void openOptionsPageSafe('protection_lock')}
+                className="font-medium text-teal-700 hover:underline"
+              >
+                {activeForegroundRequest
+                  ? 'Lock (verification required)'
+                  : activePendingActions.length > 0
+                    ? `Lock (${activePendingActions.length} pending)`
+                    : 'Lock policy'}
+              </button>
+            </div>
+          )}
+
+          {activeForegroundRequest && (
+            <div className="mt-2.5 space-y-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                  <span className="truncate font-medium tabular-nums">
+                    {activeForegroundRequest.status === 'invalidated'
+                      ? 'Lock reset — start fresh'
+                      : `Requires lock tab (${formatRemainingDurationMs(
+                          Math.max(
+                            0,
+                            activeForegroundRequest.requiredDurationMs -
+                              activeForegroundRequest.verifiedElapsedMs
+                          )
+                        )})`}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    activeForegroundRequest.status === 'invalidated'
+                      ? void handleRetryForegroundAttempt(
+                          activeForegroundRequest.attemptId
+                        )
+                      : void handleOpenForegroundLockTab(
+                          activeForegroundRequest.attemptId
+                        )
+                  }
+                  className="rounded bg-teal-700 px-2 py-0.5 font-medium text-white hover:bg-teal-800"
+                >
+                  {activeForegroundRequest.status === 'invalidated'
+                    ? 'Start fresh'
+                    : 'Open lock tab'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCancelPendingDisable(activeForegroundRequest.attemptId)
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100"
+                >
+                  <XCircle className="h-3 w-3" aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pendingDisableAction && !activeForegroundRequest && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                <span className="truncate font-medium tabular-nums">
+                  Pausing in {formatRemainingTime(pendingDisableAction.dueAt, nowMs)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCancelPendingDisable(pendingDisableAction.id)
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100"
+              >
+                <XCircle className="h-3 w-3" aria-hidden="true" />
+                <span>Cancel</span>
+              </button>
+            </div>
+          )}
+
+          {statusNote && !pendingDisableAction && !activeForegroundRequest && (
+            <p className="mt-2 text-[11px] font-medium text-teal-700">
+              {statusNote}
+            </p>
+          )}
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-3.5">
@@ -194,13 +544,13 @@ export default function App() {
 
         <section className="grid grid-cols-2 gap-2.5">
           <div className="rounded-xl border border-slate-200 bg-white p-3">
-            <p className="text-xs text-slate-500">Enabled keywords</p>
+            <p className="text-xs text-slate-500">Custom active</p>
             <p className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
               {loading ? '-' : enabledKeywordsCount}
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-3">
-            <p className="text-xs text-slate-500">Total rules</p>
+            <p className="text-xs text-slate-500">Custom total</p>
             <p className="mt-1 text-lg font-semibold text-slate-900 tabular-nums">
               {loading ? '-' : keywords.length}
             </p>
@@ -325,11 +675,11 @@ export default function App() {
         </button>
         <button
           type="button"
-          onClick={() => void openOptionsPageSafe('general')}
+          onClick={() => void openOptionsPageSafe('protection_lock')}
           className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
         >
-          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Settings</span>
+          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Protection lock</span>
         </button>
       </footer>
     </div>

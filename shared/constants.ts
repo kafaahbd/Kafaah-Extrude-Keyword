@@ -1,4 +1,8 @@
-import type { ExtensionSettings, InterventionSettings } from './types';
+import type {
+  ExtensionSettings,
+  InterventionSettings,
+  ProtectionLockSettings,
+} from './types';
 
 export const APP_NAME = 'Kafaah Web Parenting';
 export const APP_VERSION = '0.3.0';
@@ -10,6 +14,9 @@ export const STORAGE_KEYS = {
   WEBSITE_RULES: 'kafaah_website_rules_v1',
   WEBSITE_CATEGORIES: 'kafaah_website_categories_v1',
   WEBSITE_WHITELIST: 'kafaah_website_whitelist_v1',
+  PENDING_PROTECTION_ACTIONS: 'kafaah_pending_actions_v1',
+  FOREGROUND_LOCK_ATTEMPT: 'kafaah_foreground_lock_v1',
+  SESSION_LOCK_TOKEN_KEY: 'kafaah_foreground_session_token_v1',
   MIGRATIONS: 'kafaah_migrations_v1',
 } as const;
 
@@ -22,6 +29,34 @@ export const LIMITS = {
   MAX_PROTECTED_DOCUMENTS_CACHE: 50,
   GO_BACK_COOLDOWN_MS: 3000,
 } as const;
+
+export const PROTECTION_LOCK_LIMITS = {
+  MIN_DELAY_MINUTES: 1,
+  MAX_DELAY_MINUTES: 1440,
+  DEFAULT_DEACTIVATION_DELAY_MINUTES: 15,
+  DEFAULT_KEYWORD_REMOVAL_DELAY_MINUTES: 15,
+  PRESET_DELAY_MINUTES: [1, 5, 15, 30, 60, 180, 360, 1440] as const,
+  ALARM_PREFIX: 'kafaah_protection_lock:',
+  RECONCILE_ALARM_NAME: 'kafaah_protection_lock:reconcile',
+  MAX_PENDING_ACTIONS: 200,
+  MIN_ALARM_LEAD_MS: 1000,
+} as const;
+
+export const FOREGROUND_LOCK_LIMITS = {
+  LOCK_PAGE_PATH: '/protection-lock.html',
+  HEARTBEAT_INTERVAL_MS: 1000,
+  MAX_HEARTBEAT_GAP_MS: 4500,
+  MIN_CLOCK_BACKWARD_TOLERANCE_MS: -250,
+  WINDOW_ID_NONE: -1,
+  MAX_HISTORY_ATTEMPTS: 30,
+} as const;
+
+export const DEFAULT_PROTECTION_LOCK_SETTINGS: ProtectionLockSettings = {
+  enabled: true,
+  deactivationDelayMinutes: PROTECTION_LOCK_LIMITS.DEFAULT_DEACTIVATION_DELAY_MINUTES,
+  keywordRemovalDelayMinutes: PROTECTION_LOCK_LIMITS.DEFAULT_KEYWORD_REMOVAL_DELAY_MINUTES,
+  maxDelayMinutes: PROTECTION_LOCK_LIMITS.MAX_DELAY_MINUTES,
+};
 
 export const MEDIA_LIMITS = {
   MAX_IMAGE_BYTES: 5 * 1024 * 1024, // 5 MB
@@ -109,8 +144,10 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   pageProtectionEnabled: true,
   websiteProtectionEnabled: true,
   defaultBlockingMode: 'block_page',
+  diagnosticsEnabled: false,
   whitelist: [],
   intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+  protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
 };
 
 export const OVERLAY_HOST_ID = 'kafaah-extrude-keyword-overlay-host';

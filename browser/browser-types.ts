@@ -7,6 +7,8 @@ export interface RuntimeCapabilities {
   hasOpenOptionsPage: boolean;
   hasOffscreenApi: boolean;
   hasDeclarativeNetRequest: boolean;
+  hasAlarmsApi: boolean;
+  hasWindowsApi: boolean;
 }
 
 export interface NavigationResult {

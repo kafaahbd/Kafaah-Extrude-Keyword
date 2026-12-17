@@ -1,20 +1,72 @@
 import { browser } from 'wxt/browser';
 import { openOptionsPageSafe } from '../browser/browser-adapter';
+import { builtInRuleProvider } from '../engine/built-in-protection/built-in-rule-provider';
 import { interventionController } from '../intervention/intervention-controller';
+import { protectionLockController } from '../protection-lock/protection-lock-controller';
 import type {
+  ForegroundLockActionResult,
+  ProtectionLockOperationResult,
+} from '../protection-lock/protection-lock-types';
+import type {
+  BuiltInProtectionStatusResponseData,
   ExecuteInterventionResponseData,
   ExtensionMessage,
+  ForegroundLockStatusResponseData,
   GoBackResponseData,
   MessageResponse,
+  ProtectionLockOperationResponseData,
   ProtectionStateResponseData,
   SoundStatusResponseData,
   VisualReminderResponseData,
   WebsiteAccessCheckResponseData,
   WebsiteDnrStatusResponseData,
 } from '../shared/messages';
+import { settingsRepository } from '../storage/settings-repository';
 import { detectionController } from './detection-controller';
 import { navigationController } from './navigation-controller';
 import { websiteProtectionController } from './website-protection-controller';
+
+function toLockResponse(
+  result: ProtectionLockOperationResult
+): MessageResponse<ProtectionLockOperationResponseData> {
+  if (!result.ok) {
+    return { ok: false, error: result.error ?? 'Operation could not be completed.' };
+  }
+  return {
+    ok: true,
+    data: {
+      appliedImmediately: result.appliedImmediately,
+      pendingCreated: result.pendingCreated,
+      message: result.message,
+      action: result.action,
+      foregroundAttempt: result.foregroundAttempt,
+      settings: result.settings,
+      keywords: result.keywords,
+      pendingActions: result.pendingActions,
+      completedNotifications: result.completedNotifications,
+    },
+  };
+}
+
+function toForegroundResponse(
+  result: ForegroundLockActionResult
+): MessageResponse<ForegroundLockStatusResponseData> {
+  if (!result.ok) {
+    return { ok: false, error: result.error ?? 'Operation could not be completed.' };
+  }
+  return {
+    ok: true,
+    data: {
+      state: result.state,
+      settings: result.settings,
+      keywords: result.keywords,
+      ...(result.message ? { message: result.message } : {}),
+      ...(result.completedNotifications.length > 0
+        ? { completedNotifications: result.completedNotifications }
+        : {}),
+    },
+  };
+}
 
 function isValidExtensionMessage(raw: unknown): raw is ExtensionMessage {
   if (!raw || typeof raw !== 'object') {
@@ -26,7 +78,8 @@ function isValidExtensionMessage(raw: unknown): raw is ExtensionMessage {
 
 async function routeMessage(
   message: ExtensionMessage,
-  senderTabId: number | undefined
+  senderTabId: number | undefined,
+  senderWindowId: number | undefined
 ): Promise<MessageResponse<unknown>> {
   switch (message.type) {
     case 'GET_PROTECTION_STATE': {
@@ -50,6 +103,17 @@ async function routeMessage(
           triggerAudio: message.payload.triggerAudio,
         });
       return { ok: true, data: result };
+    }
+
+    case 'TRIGGER_INTERVENTION_AUDIO': {
+      detectionController.recordDetectionEvent(message.payload.detection);
+      const status: SoundStatusResponseData =
+        await interventionController.executeAudioOnly({
+          detection: message.payload.detection,
+          action: message.payload.action,
+          documentKey: message.payload.documentKey,
+        });
+      return { ok: true, data: status };
     }
 
     case 'GET_VISUAL_REMINDER': {
@@ -119,6 +183,121 @@ async function routeMessage(
       return { ok: true, data };
     }
 
+    case 'GET_BUILT_IN_PROTECTION_STATUS': {
+      const settings = await settingsRepository.getSettings();
+      const status: BuiltInProtectionStatusResponseData =
+        builtInRuleProvider.getPublicStatus(settings.protectionEnabled);
+      return { ok: true, data: status };
+    }
+
+    case 'GET_PROTECTION_LOCK_STATE': {
+      const res = await protectionLockController.getSnapshot();
+      return toLockResponse(res);
+    }
+
+    case 'REQUEST_PROTECTION_TOGGLE': {
+      const res = await protectionLockController.requestProtectionToggle(
+        message.payload.enabled
+      );
+      return toLockResponse(res);
+    }
+
+    case 'REQUEST_REMOVE_CUSTOM_KEYWORD': {
+      const res = await protectionLockController.requestRemoveCustomKeyword(
+        message.payload.keywordId
+      );
+      return toLockResponse(res);
+    }
+
+    case 'REQUEST_UPDATE_CUSTOM_KEYWORD': {
+      const res = await protectionLockController.requestUpdateCustomKeyword(
+        message.payload.keywordId,
+        message.payload.patch
+      );
+      return toLockResponse(res);
+    }
+
+    case 'REQUEST_UPDATE_DELAY_POLICY': {
+      const res = await protectionLockController.requestUpdateDelayPolicy(
+        message.payload
+      );
+      return toLockResponse(res);
+    }
+
+    case 'CANCEL_PENDING_ACTION': {
+      const res = await protectionLockController.cancelPendingAction(
+        message.payload.actionId
+      );
+      return toLockResponse(res);
+    }
+
+    case 'RECONCILE_PENDING_ACTIONS': {
+      const res = await protectionLockController.reconcileDueActions();
+      return toLockResponse(res);
+    }
+
+    case 'GET_FOREGROUND_LOCK_STATE': {
+      const res = await protectionLockController.getForegroundLockState(
+        message.payload?.attemptId
+      );
+      return toForegroundResponse(res);
+    }
+
+    case 'FOCUS_FOREGROUND_LOCK_TAB': {
+      const res = await protectionLockController.focusForegroundLockTab(
+        message.payload?.attemptId
+      );
+      return toForegroundResponse(res);
+    }
+
+    case 'REGISTER_FOREGROUND_LOCK_VIEW': {
+      const res = await protectionLockController.registerLockView({
+        attemptId: message.payload.attemptId,
+        senderTabId,
+        senderWindowId,
+        pageVisible: message.payload.pageVisible,
+        windowHasFocus: message.payload.windowHasFocus,
+      });
+      return toForegroundResponse(res);
+    }
+
+    case 'FOREGROUND_LOCK_HEARTBEAT': {
+      const res = await protectionLockController.processHeartbeat({
+        attemptId: message.payload.attemptId,
+        senderTabId,
+        senderWindowId,
+        pageVisible: message.payload.pageVisible,
+        windowHasFocus: message.payload.windowHasFocus,
+      });
+      return toForegroundResponse(res);
+    }
+
+    case 'FOREGROUND_LOCK_INTERRUPTED': {
+      const res = await protectionLockController.handlePageInterrupted(
+        message.payload.attemptId,
+        message.payload.reason
+      );
+      return toForegroundResponse(res);
+    }
+
+    case 'RETRY_FOREGROUND_LOCK_ATTEMPT': {
+      const res = await protectionLockController.retryForegroundAttempt({
+        attemptId: message.payload.attemptId,
+        senderTabId,
+        senderWindowId,
+        pageVisible: message.payload.pageVisible,
+        windowHasFocus: message.payload.windowHasFocus,
+      });
+      return toForegroundResponse(res);
+    }
+
+    case 'CANCEL_FOREGROUND_LOCK_ATTEMPT': {
+      const res = await protectionLockController.cancelForegroundAttempt(
+        message.payload.attemptId
+      );
+      return toForegroundResponse(res);
+    }
+
     default: {
       return { ok: false, error: 'Unsupported message type.' };
     }
@@ -146,8 +325,9 @@ export function registerBackgroundMessageHandler(): void {
     }
 
     const senderTabId = sender.tab?.id;
+    const senderWindowId = sender.tab?.windowId;
 
-    routeMessage(rawMessage, senderTabId)
+    routeMessage(rawMessage, senderTabId, senderWindowId)
       .then((response) => {
         sendResponse(response);
       })

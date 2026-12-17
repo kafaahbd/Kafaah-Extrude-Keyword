@@ -326,6 +326,7 @@ const OVERLAY_STYLES = `
 export class ProtectionOverlay {
   private hostElement: HTMLElement | null = null;
   private shadowRoot: ShadowRoot | null = null;
+  private backdropElement: HTMLDivElement | null = null;
   private reminderSlot: HTMLDivElement | null = null;
   private audioBar: HTMLDivElement | null = null;
   private audioStatusEl: HTMLParagraphElement | null = null;
@@ -334,27 +335,135 @@ export class ProtectionOverlay {
   private previousOverflow: string | null = null;
   private interactionGuardActive = false;
   private activeCallbacks: OverlayCallbacks | null = null;
+  private transitionCoverMode = false;
 
   isActive(): boolean {
     return Boolean(this.hostElement && this.hostElement.isConnected);
+  }
+
+  isTransitionCoverActive(): boolean {
+    return this.isActive() && this.transitionCoverMode;
+  }
+
+  /**
+   * Immediately covers the viewport while Go Back navigation executes so no
+   * harmful content remains exposed during browser navigation IPC.
+   */
+  showTransitionCover(): boolean {
+    if (this.isActive()) {
+      return true;
+    }
+
+    const mountTarget = document.documentElement;
+    if (!mountTarget) {
+      return false;
+    }
+
+    const existing = document.getElementById(OVERLAY_HOST_ID);
+    if (existing) {
+      existing.parentNode?.removeChild(existing);
+    }
+
+    this.pauseVisibleMedia();
+
+    const host = document.createElement('div');
+    host.id = OVERLAY_HOST_ID;
+    host.setAttribute(EXTENSION_UI_ATTR, 'true');
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const styleEl = document.createElement('style');
+    styleEl.textContent = OVERLAY_STYLES;
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'kafaah-backdrop';
+    backdrop.setAttribute('role', 'status');
+    backdrop.setAttribute('aria-live', 'polite');
+
+    const card = document.createElement('div');
+    card.className = 'kafaah-card';
+
+    const brand = document.createElement('div');
+    brand.className = 'kafaah-brand';
+    const brandTitle = document.createElement('p');
+    brandTitle.className = 'kafaah-brand-title';
+    brandTitle.textContent = APP_NAME;
+    brand.appendChild(brandTitle);
+
+    const heading = document.createElement('h1');
+    heading.className = 'kafaah-heading';
+    heading.textContent = 'Returning to previous page...';
+
+    const description = document.createElement('p');
+    description.className = 'kafaah-description';
+    description.textContent =
+      'Protected content was detected. Access to this page is paused while navigating back.';
+
+    card.appendChild(brand);
+    card.appendChild(heading);
+    card.appendChild(description);
+    backdrop.appendChild(card);
+
+    shadow.appendChild(styleEl);
+    shadow.appendChild(backdrop);
+
+    this.lockPageInteractions();
+    mountTarget.appendChild(host);
+
+    if (!host.isConnected) {
+      this.unlockPageInteractions();
+      return false;
+    }
+
+    this.hostElement = host;
+    this.shadowRoot = shadow;
+    this.backdropElement = backdrop;
+    this.transitionCoverMode = true;
+    return true;
+  }
+
+  /**
+   * Promotes an active transition cover in-place to the complete protection overlay
+   * without flicker, or mounts the overlay directly if not active.
+   */
+  promoteTransitionCover(
+    detection: DetectionResult,
+    callbacks: OverlayCallbacks,
+    fallbackNotice?: string
+  ): boolean {
+    if (this.isActive() && this.transitionCoverMode && this.shadowRoot) {
+      this.transitionCoverMode = false;
+      this.activeCallbacks = callbacks;
+      this.renderFullCardIntoBackdrop(detection, callbacks, fallbackNotice);
+      return this.isActive();
+    }
+    return this.show(detection, callbacks, fallbackNotice);
   }
 
   show(
     detection: DetectionResult,
     callbacks: OverlayCallbacks,
     fallbackNotice?: string
-  ): void {
-    // Prevent duplicate overlay injection.
-    if (this.isActive() || document.getElementById(OVERLAY_HOST_ID)) {
-      return;
+  ): boolean {
+    if (this.isActive()) {
+      if (this.transitionCoverMode) {
+        return this.promoteTransitionCover(detection, callbacks, fallbackNotice);
+      }
+      return true;
+    }
+
+    // Remove any orphaned stale host owned by an invalidated context.
+    const orphan = document.getElementById(OVERLAY_HOST_ID);
+    if (orphan && orphan !== this.hostElement) {
+      orphan.parentNode?.removeChild(orphan);
     }
 
     const mountTarget = document.documentElement;
     if (!mountTarget) {
-      return;
+      return false;
     }
 
     this.activeCallbacks = callbacks;
+    this.transitionCoverMode = false;
     this.pauseVisibleMedia();
 
     const host = document.createElement('div');
@@ -369,6 +478,41 @@ export class ProtectionOverlay {
 
     const backdrop = document.createElement('div');
     backdrop.className = 'kafaah-backdrop';
+
+    shadow.appendChild(styleEl);
+    shadow.appendChild(backdrop);
+
+    this.hostElement = host;
+    this.shadowRoot = shadow;
+    this.backdropElement = backdrop;
+
+    this.lockPageInteractions();
+    mountTarget.appendChild(host);
+
+    if (!host.isConnected) {
+      this.hostElement = null;
+      this.shadowRoot = null;
+      this.backdropElement = null;
+      this.activeCallbacks = null;
+      this.unlockPageInteractions();
+      return false;
+    }
+
+    this.renderFullCardIntoBackdrop(detection, callbacks, fallbackNotice);
+    return this.isActive();
+  }
+
+  private renderFullCardIntoBackdrop(
+    detection: DetectionResult,
+    callbacks: OverlayCallbacks,
+    fallbackNotice?: string
+  ): void {
+    const backdrop = this.backdropElement;
+    if (!backdrop) {
+      return;
+    }
+
+    backdrop.replaceChildren();
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-labelledby', 'kafaah-overlay-title');
@@ -376,7 +520,6 @@ export class ProtectionOverlay {
     const card = document.createElement('div');
     card.className = 'kafaah-card';
 
-    // Brand row
     const brand = document.createElement('div');
     brand.className = 'kafaah-brand';
     brand.innerHTML = `
@@ -441,9 +584,12 @@ export class ProtectionOverlay {
         return;
       }
       playSoundBtn.disabled = true;
-      const status = await this.activeCallbacks.onPlaySound();
-      playSoundBtn.disabled = false;
-      this.applyAudioStatus(status);
+      try {
+        const status = await this.activeCallbacks.onPlaySound();
+        this.applyAudioStatus(status);
+      } finally {
+        playSoundBtn.disabled = false;
+      }
     });
 
     const stopSoundBtn = document.createElement('button');
@@ -511,17 +657,27 @@ export class ProtectionOverlay {
     card.appendChild(actions);
     backdrop.appendChild(card);
 
-    shadow.appendChild(styleEl);
-    shadow.appendChild(backdrop);
+    if (typeof goBackBtn.focus === 'function') {
+      goBackBtn.focus({ preventScroll: true });
+    }
+  }
 
-    this.lockPageInteractions();
-    mountTarget.appendChild(host);
+  updateVisualReminder(visual: VisualReminderPayload | null): void {
+    if (!this.isActive() || this.transitionCoverMode) {
+      return;
+    }
+    if (visual && this.reminderSlot) {
+      this.renderVisualReminder(this.reminderSlot, visual);
+    }
+  }
 
-    this.hostElement = host;
-    this.shadowRoot = shadow;
-
-    // Move focus into the dialog so keyboard navigation stays trapped in the protection UI.
-    goBackBtn.focus({ preventScroll: true });
+  updateAudioStatus(audio: AudioPlaybackStatus | null): void {
+    if (!this.isActive() || this.transitionCoverMode) {
+      return;
+    }
+    if (audio) {
+      this.applyAudioStatus(audio);
+    }
   }
 
   /**
@@ -532,17 +688,8 @@ export class ProtectionOverlay {
     visual: VisualReminderPayload | null,
     audio: AudioPlaybackStatus | null
   ): void {
-    if (!this.isActive()) {
-      return;
-    }
-
-    if (visual && this.reminderSlot) {
-      this.renderVisualReminder(this.reminderSlot, visual);
-    }
-
-    if (audio) {
-      this.applyAudioStatus(audio);
-    }
+    this.updateVisualReminder(visual);
+    this.updateAudioStatus(audio);
   }
 
   remove(): void {
@@ -551,12 +698,14 @@ export class ProtectionOverlay {
     }
     this.hostElement = null;
     this.shadowRoot = null;
+    this.backdropElement = null;
     this.reminderSlot = null;
     this.audioBar = null;
     this.audioStatusEl = null;
     this.playSoundBtn = null;
     this.stopSoundBtn = null;
     this.activeCallbacks = null;
+    this.transitionCoverMode = false;
     this.unlockPageInteractions();
   }
 

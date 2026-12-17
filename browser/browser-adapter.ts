@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import type { OptionsSectionId } from '../shared/messages';
 import type {
   ActiveTabInfo,
   BrowserFamily,
@@ -13,7 +14,14 @@ import type {
  */
 export function isExtensionContextValid(): boolean {
   try {
-    return typeof browser !== 'undefined' && Boolean(browser.runtime?.id);
+    if (typeof browser !== 'undefined' && Boolean(browser?.runtime?.id)) {
+      return true;
+    }
+    const g = globalThis as unknown as {
+      browser?: { runtime?: { id?: string } };
+      chrome?: { runtime?: { id?: string } };
+    };
+    return Boolean(g.browser?.runtime?.id ?? g.chrome?.runtime?.id);
   } catch {
     return false;
   }
@@ -178,6 +186,10 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
     browserFamily = 'unknown';
   }
 
+  const hasWindowsApi = Boolean(
+    (browser as unknown as { windows?: { get?: unknown } })?.windows?.get
+  );
+
   return {
     browserFamily,
     hasStorageLocal: Boolean(browser?.storage?.local),
@@ -185,6 +197,8 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
     hasOpenOptionsPage: typeof browser?.runtime?.openOptionsPage === 'function',
     hasOffscreenApi: hasOffscreenAudioSupport(),
     hasDeclarativeNetRequest: hasDeclarativeNetRequestSupport(),
+    hasAlarmsApi: Boolean(browser?.alarms?.create),
+    hasWindowsApi,
   };
 }
 
@@ -312,7 +326,7 @@ export async function getActiveTabInfo(): Promise<ActiveTabInfo | null> {
  * Opens the extension options page with fallback to creating a tab for options.html.
  */
 export async function openOptionsPageSafe(
-  section?: 'general' | 'keywords' | 'website' | 'intervention' | 'whitelist' | 'backup'
+  section?: OptionsSectionId
 ): Promise<boolean> {
   if (!isExtensionContextValid()) {
     return false;

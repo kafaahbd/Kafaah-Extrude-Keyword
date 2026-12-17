@@ -15,8 +15,8 @@ export default defineConfig({
       short_name: 'Kafaah Keyword',
       description:
         'Privacy-first local keyword and phrase protection across searches and webpage content.',
-      version: '0.1.0',
-      permissions: ['storage', 'tabs'],
+      version: '0.2.0',
+      permissions: isFirefox ? ['storage', 'tabs'] : ['storage', 'tabs', 'offscreen'],
       host_permissions: ['http://*/*', 'https://*/*'],
       action: {
         default_title: 'Kafaah Extrude Keyword',

@@ -1,10 +1,14 @@
 import { browser } from 'wxt/browser';
 import { openOptionsPageSafe } from '../browser/browser-adapter';
+import { interventionController } from '../intervention/intervention-controller';
 import type {
+  ExecuteInterventionResponseData,
   ExtensionMessage,
   GoBackResponseData,
   MessageResponse,
   ProtectionStateResponseData,
+  SoundStatusResponseData,
+  VisualReminderResponseData,
 } from '../shared/messages';
 import { detectionController } from './detection-controller';
 import { navigationController } from './navigation-controller';
@@ -30,6 +34,37 @@ async function routeMessage(
 
     case 'REPORT_DETECTION': {
       detectionController.recordDetectionEvent(message.payload.detection);
+      return { ok: true, data: undefined };
+    }
+
+    case 'EXECUTE_INTERVENTION': {
+      detectionController.recordDetectionEvent(message.payload.detection);
+      const result: ExecuteInterventionResponseData =
+        await interventionController.execute({
+          detection: message.payload.detection,
+          action: message.payload.action,
+          documentKey: message.payload.documentKey,
+          triggerAudio: message.payload.triggerAudio,
+        });
+      return { ok: true, data: result };
+    }
+
+    case 'GET_VISUAL_REMINDER': {
+      const visual: VisualReminderResponseData =
+        await interventionController.getVisualReminder();
+      return { ok: true, data: visual };
+    }
+
+    case 'REQUEST_PLAY_SOUND': {
+      const status: SoundStatusResponseData =
+        await interventionController.playManualOrPreviewSound(
+          message.payload ?? {}
+        );
+      return { ok: true, data: status };
+    }
+
+    case 'REQUEST_STOP_SOUND': {
+      await interventionController.stopSound();
       return { ok: true, data: undefined };
     }
 
@@ -69,6 +104,14 @@ export function registerBackgroundMessageHandler(): void {
 
     if (!isValidExtensionMessage(rawMessage)) {
       sendResponse({ ok: false, error: 'Malformed extension message.' });
+      return false;
+    }
+
+    // Offscreen-targeted messages are handled exclusively by the offscreen document.
+    if (
+      rawMessage.type === 'OFFSCREEN_PLAY_AUDIO' ||
+      rawMessage.type === 'OFFSCREEN_STOP_AUDIO'
+    ) {
       return false;
     }
 

@@ -1,6 +1,7 @@
 import { logDevWarning } from '../browser/browser-adapter';
 import type { ProtectionStateResponseData } from '../shared/messages';
 import type { DetectionResult } from '../shared/types';
+import { ayahRepository } from '../storage/ayah-repository';
 import { keywordRepository } from '../storage/keyword-repository';
 import { settingsRepository } from '../storage/settings-repository';
 
@@ -10,6 +11,7 @@ export class DetectionController {
       await Promise.all([
         settingsRepository.ensureInitialized(),
         keywordRepository.ensureInitialized(),
+        ayahRepository.ensureInitialized(),
       ]);
     } catch (error) {
       logDevWarning(

@@ -1,3 +1,7 @@
+import type {
+  AudioPlaybackStatus,
+  VisualReminderPayload,
+} from '../intervention/intervention-types';
 import {
   APP_NAME,
   EXTENSION_UI_ATTR,
@@ -8,6 +12,8 @@ import type { DetectionResult, DetectionSource } from '../shared/types';
 export interface OverlayCallbacks {
   onGoBack: () => Promise<{ navigated: boolean; reason: string }>;
   onOpenSettings: () => void;
+  onPlaySound?: () => Promise<AudioPlaybackStatus>;
+  onStopSound?: () => Promise<void>;
 }
 
 const SOURCE_LABELS: Record<DetectionSource, string> = {
@@ -40,7 +46,7 @@ const OVERLAY_STYLES = `
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: 20px;
     background: rgba(15, 23, 42, 0.94);
     backdrop-filter: blur(8px);
     color: #0f172a;
@@ -49,11 +55,13 @@ const OVERLAY_STYLES = `
 
   .kafaah-card {
     width: 100%;
-    max-width: 480px;
+    max-width: 560px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
     background: #ffffff;
     border: 1px solid #e2e8f0;
     border-radius: 12px;
-    padding: 28px;
+    padding: 26px;
     box-shadow: 0 24px 48px -12px rgba(2, 6, 23, 0.45);
   }
 
@@ -61,15 +69,15 @@ const OVERLAY_STYLES = `
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-bottom: 20px;
+    margin-bottom: 18px;
   }
 
   .kafaah-brand-mark {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 36px;
-    height: 36px;
+    width: 34px;
+    height: 34px;
     border-radius: 8px;
     background: #0f766e;
     color: #ffffff;
@@ -86,27 +94,111 @@ const OVERLAY_STYLES = `
 
   .kafaah-heading {
     margin: 0 0 8px 0;
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     line-height: 1.25;
     color: #0f172a;
   }
 
   .kafaah-description {
-    margin: 0 0 20px 0;
+    margin: 0 0 18px 0;
     font-size: 14px;
     line-height: 1.6;
     color: #475569;
   }
 
+  .kafaah-reminder-slot {
+    display: grid;
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  .kafaah-reminder-slot:empty {
+    display: none;
+  }
+
+  .kafaah-image-frame {
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    background: #f8fafc;
+    padding: 10px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+
+  .kafaah-reminder-img {
+    display: block;
+    max-width: 100%;
+    max-height: 220px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+
+  .kafaah-quran-card {
+    border: 1px solid #ccfbf1;
+    border-radius: 10px;
+    background: #f0fdfa;
+    padding: 18px;
+    display: grid;
+    gap: 12px;
+  }
+
+  .kafaah-quran-arabic {
+    margin: 0;
+    direction: rtl;
+    text-align: right;
+    font-family: "Amiri", "Scheherazade New", "Noto Naskh Arabic", "Traditional Arabic", serif;
+    font-size: 22px;
+    line-height: 2.0;
+    color: #0f172a;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .kafaah-quran-bengali {
+    margin: 0;
+    font-family: "Noto Sans Bengali", "Hind Siliguri", "SolaimanLipi", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    line-height: 1.75;
+    color: #1e293b;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .kafaah-quran-meta {
+    margin: 0;
+    padding-top: 8px;
+    border-top: 1px solid #99f6e4;
+    font-size: 12px;
+    font-weight: 600;
+    color: #115e59;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .kafaah-reminder-warning {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    font-size: 12px;
+    color: #475569;
+  }
+
   .kafaah-details {
-    margin: 0 0 20px 0;
-    padding: 14px 16px;
+    margin: 0 0 16px 0;
+    padding: 12px 14px;
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-radius: 8px;
     display: grid;
-    gap: 8px;
+    gap: 6px;
     font-size: 13px;
   }
 
@@ -136,6 +228,30 @@ const OVERLAY_STYLES = `
     border: 1px solid #fde68a;
     border-radius: 8px;
     padding: 10px 12px;
+  }
+
+  .kafaah-audio-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 16px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+  }
+
+  .kafaah-audio-status {
+    margin: 0;
+    font-size: 12px;
+    color: #334155;
+  }
+
+  .kafaah-audio-buttons {
+    display: flex;
+    gap: 8px;
   }
 
   .kafaah-actions {
@@ -179,12 +295,29 @@ const OVERLAY_STYLES = `
     transition: background-color 150ms ease;
   }
 
-  .kafaah-btn-secondary:hover {
+  .kafaah-btn-secondary:hover:not(:disabled) {
+    background: #f1f5f9;
+  }
+
+  .kafaah-btn-compact {
+    appearance: none;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .kafaah-btn-compact:hover:not(:disabled) {
     background: #f1f5f9;
   }
 
   .kafaah-btn-primary:focus-visible,
-  .kafaah-btn-secondary:focus-visible {
+  .kafaah-btn-secondary:focus-visible,
+  .kafaah-btn-compact:focus-visible {
     outline: 2px solid #0d9488;
     outline-offset: 2px;
   }
@@ -193,8 +326,14 @@ const OVERLAY_STYLES = `
 export class ProtectionOverlay {
   private hostElement: HTMLElement | null = null;
   private shadowRoot: ShadowRoot | null = null;
+  private reminderSlot: HTMLDivElement | null = null;
+  private audioBar: HTMLDivElement | null = null;
+  private audioStatusEl: HTMLParagraphElement | null = null;
+  private playSoundBtn: HTMLButtonElement | null = null;
+  private stopSoundBtn: HTMLButtonElement | null = null;
   private previousOverflow: string | null = null;
   private interactionGuardActive = false;
+  private activeCallbacks: OverlayCallbacks | null = null;
 
   isActive(): boolean {
     return Boolean(this.hostElement && this.hostElement.isConnected);
@@ -215,6 +354,7 @@ export class ProtectionOverlay {
       return;
     }
 
+    this.activeCallbacks = callbacks;
     this.pauseVisibleMedia();
 
     const host = document.createElement('div');
@@ -262,6 +402,10 @@ export class ProtectionOverlay {
     description.textContent =
       'A keyword or phrase from your local protection list was detected on this page. Access to the underlying page is paused.';
 
+    const reminderSlot = document.createElement('div');
+    reminderSlot.className = 'kafaah-reminder-slot';
+    this.reminderSlot = reminderSlot;
+
     const details = document.createElement('div');
     details.className = 'kafaah-details';
     details.appendChild(
@@ -278,6 +422,53 @@ export class ProtectionOverlay {
     } else {
       feedbackEl.style.display = 'none';
     }
+
+    const audioBar = document.createElement('div');
+    audioBar.className = 'kafaah-audio-bar';
+    const audioStatusEl = document.createElement('p');
+    audioStatusEl.className = 'kafaah-audio-status';
+    audioStatusEl.textContent = 'Sound alert ready';
+
+    const audioButtons = document.createElement('div');
+    audioButtons.className = 'kafaah-audio-buttons';
+
+    const playSoundBtn = document.createElement('button');
+    playSoundBtn.type = 'button';
+    playSoundBtn.className = 'kafaah-btn-compact';
+    playSoundBtn.textContent = 'Play sound';
+    playSoundBtn.addEventListener('click', async () => {
+      if (!this.activeCallbacks?.onPlaySound) {
+        return;
+      }
+      playSoundBtn.disabled = true;
+      const status = await this.activeCallbacks.onPlaySound();
+      playSoundBtn.disabled = false;
+      this.applyAudioStatus(status);
+    });
+
+    const stopSoundBtn = document.createElement('button');
+    stopSoundBtn.type = 'button';
+    stopSoundBtn.className = 'kafaah-btn-compact';
+    stopSoundBtn.textContent = 'Stop sound';
+    stopSoundBtn.addEventListener('click', async () => {
+      if (!this.activeCallbacks?.onStopSound) {
+        return;
+      }
+      await this.activeCallbacks.onStopSound();
+      if (this.audioStatusEl) {
+        this.audioStatusEl.textContent = 'Sound alert stopped.';
+      }
+    });
+
+    audioButtons.appendChild(playSoundBtn);
+    audioButtons.appendChild(stopSoundBtn);
+    audioBar.appendChild(audioStatusEl);
+    audioBar.appendChild(audioButtons);
+
+    this.audioBar = audioBar;
+    this.audioStatusEl = audioStatusEl;
+    this.playSoundBtn = playSoundBtn;
+    this.stopSoundBtn = stopSoundBtn;
 
     const actions = document.createElement('div');
     actions.className = 'kafaah-actions';
@@ -313,7 +504,9 @@ export class ProtectionOverlay {
     card.appendChild(brand);
     card.appendChild(heading);
     card.appendChild(description);
+    card.appendChild(reminderSlot);
     card.appendChild(details);
+    card.appendChild(audioBar);
     card.appendChild(feedbackEl);
     card.appendChild(actions);
     backdrop.appendChild(card);
@@ -331,13 +524,162 @@ export class ProtectionOverlay {
     goBackBtn.focus({ preventScroll: true });
   }
 
+  /**
+   * Hydrates optional visual reminder and audio status into an already-active overlay
+   * without blocking initial page protection.
+   */
+  updateIntervention(
+    visual: VisualReminderPayload | null,
+    audio: AudioPlaybackStatus | null
+  ): void {
+    if (!this.isActive()) {
+      return;
+    }
+
+    if (visual && this.reminderSlot) {
+      this.renderVisualReminder(this.reminderSlot, visual);
+    }
+
+    if (audio) {
+      this.applyAudioStatus(audio);
+    }
+  }
+
   remove(): void {
     if (this.hostElement && this.hostElement.parentNode) {
       this.hostElement.parentNode.removeChild(this.hostElement);
     }
     this.hostElement = null;
     this.shadowRoot = null;
+    this.reminderSlot = null;
+    this.audioBar = null;
+    this.audioStatusEl = null;
+    this.playSoundBtn = null;
+    this.stopSoundBtn = null;
+    this.activeCallbacks = null;
     this.unlockPageInteractions();
+  }
+
+  private renderVisualReminder(
+    slot: HTMLDivElement,
+    visual: VisualReminderPayload
+  ): void {
+    slot.replaceChildren();
+
+    if (!visual.enabled || visual.type === 'none') {
+      return;
+    }
+
+    if (visual.image) {
+      const frame = document.createElement('div');
+      frame.className = 'kafaah-image-frame';
+
+      const img = document.createElement('img');
+      img.className = 'kafaah-reminder-img';
+      img.src = visual.image.dataUrl;
+      img.alt = visual.image.name || 'Visual reminder';
+      img.addEventListener('error', () => {
+        frame.replaceChildren();
+        const fallback = document.createElement('p');
+        fallback.className = 'kafaah-reminder-warning';
+        fallback.textContent =
+          'Reminder image could not be displayed on this website.';
+        frame.appendChild(fallback);
+      });
+
+      frame.appendChild(img);
+      slot.appendChild(frame);
+    } else if (visual.imageMissingOrInvalid) {
+      const warn = document.createElement('p');
+      warn.className = 'kafaah-reminder-warning';
+      warn.textContent =
+        'Configured reminder image was missing or could not be loaded from local storage.';
+      slot.appendChild(warn);
+    }
+
+    if (visual.ayah) {
+      const ayah = visual.ayah.ayah;
+      const card = document.createElement('div');
+      card.className = 'kafaah-quran-card';
+
+      const arabic = document.createElement('p');
+      arabic.className = 'kafaah-quran-arabic';
+      arabic.setAttribute('dir', 'rtl');
+      arabic.setAttribute('lang', 'ar');
+      arabic.textContent = ayah.arabicText;
+
+      const bengali = document.createElement('p');
+      bengali.className = 'kafaah-quran-bengali';
+      bengali.setAttribute('lang', 'bn');
+      bengali.textContent = ayah.bengaliTranslation;
+
+      const meta = document.createElement('p');
+      meta.className = 'kafaah-quran-meta';
+
+      const surahLabel = document.createElement('span');
+      surahLabel.textContent = `${ayah.surahName} (${ayah.surahNumber}:${ayah.ayahNumber})`;
+      meta.appendChild(surahLabel);
+
+      if (ayah.reference) {
+        const refLabel = document.createElement('span');
+        refLabel.textContent = ayah.reference;
+        meta.appendChild(refLabel);
+      }
+
+      card.appendChild(arabic);
+      card.appendChild(bengali);
+      card.appendChild(meta);
+      slot.appendChild(card);
+    } else if (visual.ayahMissing) {
+      const warn = document.createElement('p');
+      warn.className = 'kafaah-reminder-warning';
+      warn.textContent =
+        'Configured Quran Ayah reminder was not found in local storage.';
+      slot.appendChild(warn);
+    }
+  }
+
+  private applyAudioStatus(status: AudioPlaybackStatus): void {
+    if (!this.audioBar || !this.audioStatusEl) {
+      return;
+    }
+
+    if (!status.soundEnabled || status.soundType === 'none') {
+      this.audioBar.style.display = 'none';
+      return;
+    }
+
+    this.audioBar.style.display = 'flex';
+
+    if (status.blockedByAutoplay) {
+      this.audioStatusEl.textContent =
+        'Automatic sound playback was blocked by the browser. Click Play sound to listen.';
+      if (this.playSoundBtn) {
+        this.playSoundBtn.textContent = 'Play sound';
+      }
+      return;
+    }
+
+    if (status.started && status.playing) {
+      this.audioStatusEl.textContent = 'Sound alert active.';
+      return;
+    }
+
+    if (status.reason === 'cooldown_active') {
+      this.audioStatusEl.textContent = 'Sound alert paused during cooldown.';
+      return;
+    }
+
+    if (status.reason === 'custom_audio_missing') {
+      this.audioStatusEl.textContent =
+        'Configured custom alert audio is missing from local storage.';
+      return;
+    }
+
+    if (!status.started) {
+      this.audioStatusEl.textContent =
+        'Sound playback unavailable automatically. You can test Play sound manually.';
+    }
   }
 
   private createDetailRow(label: string, value: string): HTMLDivElement {

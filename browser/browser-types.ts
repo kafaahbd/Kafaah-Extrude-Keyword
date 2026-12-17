@@ -5,6 +5,7 @@ export interface RuntimeCapabilities {
   hasStorageLocal: boolean;
   hasTabsGoBack: boolean;
   hasOpenOptionsPage: boolean;
+  hasOffscreenApi: boolean;
 }
 
 export interface NavigationResult {

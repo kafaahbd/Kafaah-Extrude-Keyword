@@ -17,9 +17,41 @@ export function isExtensionContextValid(): boolean {
   }
 }
 
-/**
- * Detects runtime capabilities without relying on fragile User-Agent sniffing.
- */
+interface OffscreenApiLike {
+  hasDocument?: () => Promise<boolean>;
+  createDocument?: (params: {
+    url: string;
+    reasons: string[];
+    justification: string;
+  }) => Promise<void>;
+  closeDocument?: () => Promise<void>;
+}
+
+function getOffscreenApi(): OffscreenApiLike | null {
+  try {
+    const maybeBrowserOffscreen = (
+      browser as unknown as { offscreen?: OffscreenApiLike }
+    )?.offscreen;
+    if (maybeBrowserOffscreen && typeof maybeBrowserOffscreen.createDocument === 'function') {
+      return maybeBrowserOffscreen;
+    }
+
+    const maybeGlobalChrome = (
+      globalThis as unknown as { chrome?: { offscreen?: OffscreenApiLike } }
+    )?.chrome?.offscreen;
+    if (maybeGlobalChrome && typeof maybeGlobalChrome.createDocument === 'function') {
+      return maybeGlobalChrome;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function hasOffscreenAudioSupport(): boolean {
+  return getOffscreenApi() !== null;
+}
+
 export function detectRuntimeCapabilities(): RuntimeCapabilities {
   let browserFamily: BrowserFamily = 'unknown';
 
@@ -39,7 +71,78 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
     hasStorageLocal: Boolean(browser?.storage?.local),
     hasTabsGoBack: typeof browser?.tabs?.goBack === 'function',
     hasOpenOptionsPage: typeof browser?.runtime?.openOptionsPage === 'function',
+    hasOffscreenApi: hasOffscreenAudioSupport(),
   };
+}
+
+let offscreenCreationPromise: Promise<boolean> | null = null;
+
+/**
+ * Ensures at most one Offscreen Document with AUDIO_PLAYBACK reason exists (Chromium MV3).
+ * Safely serializes concurrent creation calls.
+ */
+export async function ensureOffscreenAudioDocument(): Promise<boolean> {
+  if (!isExtensionContextValid()) {
+    return false;
+  }
+
+  const offscreen = getOffscreenApi();
+  if (!offscreen || typeof offscreen.createDocument !== 'function') {
+    return false;
+  }
+
+  if (offscreenCreationPromise) {
+    return offscreenCreationPromise;
+  }
+
+  offscreenCreationPromise = (async () => {
+    try {
+      if (typeof offscreen.hasDocument === 'function') {
+        const exists = await offscreen.hasDocument();
+        if (exists) {
+          return true;
+        }
+      }
+
+      const offscreenUrl = browser.runtime.getURL('/offscreen.html');
+      await offscreen.createDocument({
+        url: offscreenUrl,
+        reasons: ['AUDIO_PLAYBACK'],
+        justification:
+          'Play local alert sounds configured by the user when protected keywords are detected.',
+      });
+      return true;
+    } catch (error) {
+      logDevWarning(
+        'Offscreen audio document creation failed',
+        error instanceof Error ? error.message : 'unknown_error'
+      );
+      return false;
+    } finally {
+      offscreenCreationPromise = null;
+    }
+  })();
+
+  return offscreenCreationPromise;
+}
+
+export async function closeOffscreenAudioDocument(): Promise<void> {
+  const offscreen = getOffscreenApi();
+  if (!offscreen || typeof offscreen.closeDocument !== 'function') {
+    return;
+  }
+
+  try {
+    if (typeof offscreen.hasDocument === 'function') {
+      const exists = await offscreen.hasDocument();
+      if (!exists) {
+        return;
+      }
+    }
+    await offscreen.closeDocument();
+  } catch {
+    // Ignore close errors if already closed.
+  }
 }
 
 /**
@@ -95,7 +198,7 @@ export async function getActiveTabInfo(): Promise<ActiveTabInfo | null> {
  * Opens the extension options page with fallback to creating a tab for options.html.
  */
 export async function openOptionsPageSafe(
-  section?: 'general' | 'keywords' | 'whitelist' | 'backup'
+  section?: 'general' | 'keywords' | 'intervention' | 'whitelist' | 'backup'
 ): Promise<boolean> {
   if (!isExtensionContextValid()) {
     return false;

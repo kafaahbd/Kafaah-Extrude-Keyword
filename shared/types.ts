@@ -14,6 +14,44 @@ export type MatchRule =
 
 export type RecommendedAction = 'block_page' | 'go_back' | 'allow';
 
+export type VisualReminderType = 'none' | 'image' | 'quran' | 'image_and_quran';
+
+export type SoundAlertType = 'none' | 'beep' | 'siren' | 'custom';
+
+export interface InterventionSettings {
+  visualReminderEnabled: boolean;
+  visualReminderType: VisualReminderType;
+  selectedImageId?: string;
+  selectedAyahId?: string;
+  soundEnabled: boolean;
+  soundType: SoundAlertType;
+  selectedAudioId?: string;
+  soundVolume: number;
+  soundDuration: number;
+  cooldownSeconds: number;
+}
+
+export interface MediaAsset {
+  id: string;
+  type: 'image' | 'audio';
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+}
+
+export interface QuranAyah {
+  id: string;
+  arabicText: string;
+  bengaliTranslation: string;
+  surahName: string;
+  surahNumber: number;
+  ayahNumber: number;
+  reference?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface KeywordEntry {
   id: string;
   phrase: string;
@@ -29,6 +67,7 @@ export interface ExtensionSettings {
   pageProtectionEnabled: boolean;
   defaultBlockingMode: BlockingMode;
   whitelist: string[];
+  intervention: InterventionSettings;
 }
 
 export interface DetectionResult {

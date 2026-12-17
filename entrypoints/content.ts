@@ -6,12 +6,19 @@ import { ProtectionOverlay } from '../content/protection-overlay';
 import { SearchMonitor } from '../content/search-monitor';
 import { BlockDecisionEngine } from '../engine/block-decision-engine';
 import { TextSafetyEngine } from '../engine/text-safety-engine';
+import type {
+  AudioPlaybackStatus,
+  VisualReminderPayload,
+} from '../intervention/intervention-types';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../shared/constants';
 import type {
+  ExecuteInterventionResponseData,
   ExtensionMessage,
   GoBackResponseData,
   MessageResponse,
   ProtectionStateResponseData,
+  SoundStatusResponseData,
+  VisualReminderResponseData,
 } from '../shared/messages';
 import type {
   DetectionResult,
@@ -21,6 +28,29 @@ import type {
 import { validateKeywordList } from '../storage/keyword-repository';
 import { isUrlWhitelisted, validateSettings } from '../storage/settings-repository';
 import { storageService } from '../storage/storage-service';
+
+function hasCoreProtectionSettingsChanged(
+  prev: ExtensionSettings,
+  next: ExtensionSettings
+): boolean {
+  if (
+    prev.protectionEnabled !== next.protectionEnabled ||
+    prev.searchProtectionEnabled !== next.searchProtectionEnabled ||
+    prev.pageProtectionEnabled !== next.pageProtectionEnabled ||
+    prev.defaultBlockingMode !== next.defaultBlockingMode ||
+    prev.whitelist.length !== next.whitelist.length
+  ) {
+    return true;
+  }
+
+  for (let i = 0; i < prev.whitelist.length; i += 1) {
+    if (prev.whitelist[i] !== next.whitelist[i]) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
@@ -78,7 +108,8 @@ export default defineContentScript({
 
     const showProtectionScreen = (
       detection: DetectionResult,
-      fallbackNotice?: string
+      fallbackNotice?: string,
+      options: { triggerAudio: boolean } = { triggerAudio: true }
     ): void => {
       const documentKey = getDocumentKey();
       decisionEngine.markBlocked(documentKey);
@@ -87,6 +118,7 @@ export default defineContentScript({
         detection,
         {
           onGoBack: async () => {
+            void sendRuntimeMessage({ type: 'REQUEST_STOP_SOUND' });
             const response = await sendRuntimeMessage<GoBackResponseData>({
               type: 'REQUEST_GO_BACK',
               payload: {
@@ -109,9 +141,70 @@ export default defineContentScript({
               payload: { section: 'keywords' },
             });
           },
+          onPlaySound: async (): Promise<AudioPlaybackStatus> => {
+            const response = await sendRuntimeMessage<SoundStatusResponseData>({
+              type: 'REQUEST_PLAY_SOUND',
+              payload: { forceBypassCooldown: true },
+            });
+            if (response?.ok) {
+              return response.data;
+            }
+            return {
+              started: false,
+              playing: false,
+              blockedByAutoplay: false,
+              soundEnabled: currentSettings.intervention.soundEnabled,
+              soundType: currentSettings.intervention.soundType,
+              reason: 'sound_request_failed',
+            };
+          },
+          onStopSound: async () => {
+            await sendRuntimeMessage({ type: 'REQUEST_STOP_SOUND' });
+          },
         },
         fallbackNotice
       );
+
+      // Hydrate visual reminder and audio status asynchronously so blocking is never delayed.
+      if (options.triggerAudio) {
+        void sendRuntimeMessage<ExecuteInterventionResponseData>({
+          type: 'EXECUTE_INTERVENTION',
+          payload: {
+            detection,
+            action: 'block_page',
+            url: currentUrl,
+            documentKey,
+            triggerAudio: true,
+          },
+        }).then((response) => {
+          if (!isCleanedUp && response?.ok) {
+            overlay.updateIntervention(response.data.visual, response.data.audio);
+          }
+        });
+      } else {
+        void sendRuntimeMessage<VisualReminderResponseData>({
+          type: 'GET_VISUAL_REMINDER',
+        }).then((response) => {
+          if (!isCleanedUp && response?.ok) {
+            const fallbackAudioStatus: AudioPlaybackStatus | null =
+              currentSettings.intervention.soundEnabled &&
+              currentSettings.intervention.soundType !== 'none'
+                ? {
+                    started: false,
+                    playing: false,
+                    blockedByAutoplay: false,
+                    soundEnabled: true,
+                    soundType: currentSettings.intervention.soundType,
+                    reason: 'ready',
+                  }
+                : null;
+            overlay.updateIntervention(
+              response.data as VisualReminderPayload,
+              fallbackAudioStatus
+            );
+          }
+        });
+      }
     };
 
     const handleDetection = async (detection: DetectionResult): Promise<void> => {
@@ -136,12 +229,35 @@ export default defineContentScript({
       }
 
       if (decision.action === 'go_back') {
+        // Trigger optional sound non-blockingly if configured, without delaying navigation.
+        if (
+          currentSettings.intervention.soundEnabled &&
+          currentSettings.intervention.soundType !== 'none'
+        ) {
+          void sendRuntimeMessage<ExecuteInterventionResponseData>({
+            type: 'EXECUTE_INTERVENTION',
+            payload: {
+              detection: decision.detection,
+              action: 'go_back',
+              url: currentUrl,
+              documentKey,
+              triggerAudio: true,
+            },
+          });
+        }
+
         // Immediate client-side check: if tab has no history, fall back immediately without looping.
         if (window.history.length <= 1) {
           decisionEngine.markGoBackFailed(documentKey);
           showProtectionScreen(
             decision.detection,
-            'Previous page history was unavailable, so this page was blocked instead.'
+            'Previous page history was unavailable, so this page was blocked instead.',
+            {
+              triggerAudio: !(
+                currentSettings.intervention.soundEnabled &&
+                currentSettings.intervention.soundType !== 'none'
+              ),
+            }
           );
           return;
         }
@@ -159,7 +275,8 @@ export default defineContentScript({
           decisionEngine.markGoBackFailed(documentKey);
           showProtectionScreen(
             decision.detection,
-            'Unable to navigate back cleanly. The page has been blocked instead.'
+            'Unable to navigate back cleanly. The page has been blocked instead.',
+            { triggerAudio: false }
           );
           return;
         }
@@ -170,7 +287,8 @@ export default defineContentScript({
             decisionEngine.markGoBackFailed(documentKey);
             showProtectionScreen(
               decision.detection!,
-              'Navigation remained on this page, so protection overlay was activated.'
+              'Navigation remained on this page, so protection overlay was activated.',
+              { triggerAudio: false }
             );
           }
         }, 450);
@@ -178,15 +296,7 @@ export default defineContentScript({
         return;
       }
 
-      void sendRuntimeMessage({
-        type: 'REPORT_DETECTION',
-        payload: {
-          detection: decision.detection,
-          url: currentUrl,
-          documentKey,
-        },
-      });
-      showProtectionScreen(decision.detection);
+      showProtectionScreen(decision.detection, undefined, { triggerAudio: true });
     };
 
     const searchMonitor = new SearchMonitor(safetyEngine, (detection) => {
@@ -265,17 +375,23 @@ export default defineContentScript({
         return;
       }
 
-      let changed = false;
+      let shouldReapply = false;
+
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.SETTINGS)) {
-        currentSettings = validateSettings(changes[STORAGE_KEYS.SETTINGS]);
-        changed = true;
-      }
-      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
-        currentKeywords = validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]);
-        changed = true;
+        const nextSettings = validateSettings(changes[STORAGE_KEYS.SETTINGS]);
+        if (hasCoreProtectionSettingsChanged(currentSettings, nextSettings)) {
+          shouldReapply = true;
+        }
+        currentSettings = nextSettings;
       }
 
-      if (changed) {
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
+        currentKeywords = validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]);
+        shouldReapply = true;
+      }
+
+      // Do not rescan webpage DOM or reinitialize observers if only intervention settings changed.
+      if (shouldReapply) {
         decisionEngine.resetDocument(getDocumentKey());
         applyConfiguration();
       }

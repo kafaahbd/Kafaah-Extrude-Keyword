@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BellRing,
   BookKey,
   Database,
   Globe,
   SlidersHorizontal,
 } from 'lucide-react';
+import { ReminderPreview } from '../../components/intervention/ReminderPreview';
+import { SoundAlertSettings } from '../../components/intervention/SoundAlertSettings';
+import { VisualReminderSettings } from '../../components/intervention/VisualReminderSettings';
 import { KeywordForm } from '../../components/keyword/KeywordForm';
 import { KeywordTable } from '../../components/keyword/KeywordTable';
 import { DataManagementPanel } from '../../components/protection/DataManagementPanel';
@@ -13,12 +17,22 @@ import { WhitelistManager } from '../../components/protection/WhitelistManager';
 import { BrandMark } from '../../components/ui/BrandMark';
 import { ToggleSwitch } from '../../components/ui/ToggleSwitch';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../shared/constants';
-import type { BlockingMode, ExtensionSettings, KeywordEntry } from '../../shared/types';
+import type { OptionsSectionId } from '../../shared/messages';
+import type {
+  BlockingMode,
+  ExtensionSettings,
+  InterventionSettings,
+  KeywordEntry,
+  MediaAsset,
+  QuranAyah,
+} from '../../shared/types';
+import { ayahRepository, validateQuranAyahList } from '../../storage/ayah-repository';
 import { keywordRepository, validateKeywordList } from '../../storage/keyword-repository';
+import { mediaRepository } from '../../storage/media-repository';
 import { settingsRepository, validateSettings } from '../../storage/settings-repository';
 import { storageService } from '../../storage/storage-service';
 
-type SectionId = 'general' | 'keywords' | 'whitelist' | 'backup';
+type SectionId = OptionsSectionId;
 
 const NAV_ITEMS: Array<{
   id: SectionId;
@@ -27,6 +41,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'general', label: 'General Settings', icon: SlidersHorizontal },
   { id: 'keywords', label: 'Keyword Database', icon: BookKey },
+  { id: 'intervention', label: 'Intervention & Reminders', icon: BellRing },
   { id: 'whitelist', label: 'Website Whitelist', icon: Globe },
   { id: 'backup', label: 'Data & Reset', icon: Database },
 ];
@@ -38,6 +53,7 @@ function getInitialSection(): SectionId {
     if (
       section === 'general' ||
       section === 'keywords' ||
+      section === 'intervention' ||
       section === 'whitelist' ||
       section === 'backup'
     ) {
@@ -53,17 +69,30 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SectionId>(getInitialSection);
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [keywords, setKeywords] = useState<KeywordEntry[]>([]);
+  const [ayahs, setAyahs] = useState<QuranAyah[]>([]);
+  const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([]);
   const [editingKeyword, setEditingKeyword] = useState<KeywordEntry | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const refreshMedia = useCallback(async () => {
+    mediaRepository.invalidateCache();
+    const list = await mediaRepository.listMedia();
+    setMediaAssets(list);
+  }, []);
+
   const loadAll = useCallback(async () => {
     try {
-      const [loadedSettings, loadedKeywords] = await Promise.all([
-        settingsRepository.getSettings(),
-        keywordRepository.getAll(),
-      ]);
+      const [loadedSettings, loadedKeywords, loadedAyahs, loadedMedia] =
+        await Promise.all([
+          settingsRepository.getSettings(),
+          keywordRepository.getAll(),
+          ayahRepository.getAll(),
+          mediaRepository.listMedia(),
+        ]);
       setSettings(loadedSettings);
       setKeywords(loadedKeywords);
+      setAyahs(loadedAyahs);
+      setMediaAssets(loadedMedia);
     } finally {
       setLoading(false);
     }
@@ -79,6 +108,9 @@ export default function App() {
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
         setKeywords(validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]));
       }
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.AYAHS)) {
+        setAyahs(validateQuranAyahList(changes[STORAGE_KEYS.AYAHS]));
+      }
     });
 
     return unsubscribe;
@@ -90,8 +122,24 @@ export default function App() {
   );
   const disabledCount = keywords.length - enabledCount;
 
+  const imageAssets = useMemo(
+    () => mediaAssets.filter((item) => item.type === 'image'),
+    [mediaAssets]
+  );
+  const audioAssets = useMemo(
+    () => mediaAssets.filter((item) => item.type === 'audio'),
+    [mediaAssets]
+  );
+
   const updateSettings = async (patch: Partial<ExtensionSettings>) => {
     const updated = await settingsRepository.updateSettings(patch);
+    setSettings(updated);
+  };
+
+  const updateInterventionSettings = async (
+    patch: Partial<InterventionSettings>
+  ) => {
+    const updated = await settingsRepository.updateInterventionSettings(patch);
     setSettings(updated);
   };
 
@@ -158,9 +206,13 @@ export default function App() {
     const [resetSettings] = await Promise.all([
       settingsRepository.resetSettings(),
       keywordRepository.clearAll(),
+      ayahRepository.clearAll(),
+      mediaRepository.clearAllMedia(),
     ]);
     setSettings(resetSettings);
     setKeywords([]);
+    setAyahs([]);
+    setMediaAssets([]);
     setEditingKeyword(null);
   };
 
@@ -197,7 +249,7 @@ export default function App() {
           <div className="hidden border-t border-slate-200 px-5 py-4 text-xs text-slate-500 lg:block">
             <p className="font-medium text-slate-700">Local processing</p>
             <p className="mt-1 leading-relaxed">
-              All keyword matching and settings remain strictly in browser local storage.
+              Keywords, Quran Ayahs, and uploaded media remain strictly in browser local storage.
             </p>
           </div>
         </aside>
@@ -330,6 +382,30 @@ export default function App() {
                       onToggle={(id, enabled) => void handleToggleKeyword(id, enabled)}
                       onEdit={(entry) => setEditingKeyword(entry)}
                       onDelete={(id) => void handleDeleteKeyword(id)}
+                    />
+                  </div>
+                )}
+
+                {activeSection === 'intervention' && (
+                  <div className="space-y-5">
+                    <VisualReminderSettings
+                      settings={settings.intervention}
+                      images={imageAssets}
+                      ayahs={ayahs}
+                      onUpdateIntervention={updateInterventionSettings}
+                      onImagesChanged={refreshMedia}
+                      onAyahsChanged={setAyahs}
+                    />
+                    <SoundAlertSettings
+                      settings={settings.intervention}
+                      audioFiles={audioAssets}
+                      onUpdateIntervention={updateInterventionSettings}
+                      onAudioChanged={refreshMedia}
+                    />
+                    <ReminderPreview
+                      blockingMode={settings.defaultBlockingMode}
+                      intervention={settings.intervention}
+                      ayahs={ayahs}
                     />
                   </div>
                 )}

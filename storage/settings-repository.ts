@@ -1,5 +1,15 @@
-import { DEFAULT_SETTINGS, LIMITS, STORAGE_KEYS } from '../shared/constants';
-import type { BlockingMode, ExtensionSettings } from '../shared/types';
+import { validateInterventionSettings } from '../intervention/intervention-validator';
+import {
+  DEFAULT_INTERVENTION_SETTINGS,
+  DEFAULT_SETTINGS,
+  LIMITS,
+  STORAGE_KEYS,
+} from '../shared/constants';
+import type {
+  BlockingMode,
+  ExtensionSettings,
+  InterventionSettings,
+} from '../shared/types';
 import { storageService } from './storage-service';
 
 const VALID_HOSTNAME_RE =
@@ -91,7 +101,10 @@ export function isUrlWhitelisted(rawUrl: string, whitelist: string[]): boolean {
 
 export function validateSettings(raw: unknown): ExtensionSettings {
   if (!raw || typeof raw !== 'object') {
-    return { ...DEFAULT_SETTINGS };
+    return {
+      ...DEFAULT_SETTINGS,
+      intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+    };
   }
 
   const record = raw as Record<string, unknown>;
@@ -128,6 +141,7 @@ export function validateSettings(raw: unknown): ExtensionSettings {
       ? record.defaultBlockingMode
       : DEFAULT_SETTINGS.defaultBlockingMode,
     whitelist: Array.from(whitelistSet),
+    intervention: validateInterventionSettings(record.intervention),
   };
 }
 
@@ -140,7 +154,10 @@ class SettingsRepository {
   async ensureInitialized(): Promise<ExtensionSettings> {
     const raw = await storageService.get<unknown>(STORAGE_KEYS.SETTINGS, null);
     if (raw === null) {
-      const initial = { ...DEFAULT_SETTINGS };
+      const initial: ExtensionSettings = {
+        ...DEFAULT_SETTINGS,
+        intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+      };
       await storageService.set(STORAGE_KEYS.SETTINGS, initial);
       return initial;
     }
@@ -155,9 +172,24 @@ class SettingsRepository {
     const merged = validateSettings({
       ...current,
       ...partial,
+      intervention: partial.intervention
+        ? { ...current.intervention, ...partial.intervention }
+        : current.intervention,
     });
     await storageService.set(STORAGE_KEYS.SETTINGS, merged);
     return merged;
+  }
+
+  async updateInterventionSettings(
+    partial: Partial<InterventionSettings>
+  ): Promise<ExtensionSettings> {
+    const current = await this.getSettings();
+    return this.updateSettings({
+      intervention: {
+        ...current.intervention,
+        ...partial,
+      },
+    });
   }
 
   async addWhitelistHost(rawHost: string): Promise<{
@@ -209,7 +241,10 @@ class SettingsRepository {
   }
 
   async resetSettings(): Promise<ExtensionSettings> {
-    const resetValue: ExtensionSettings = { ...DEFAULT_SETTINGS };
+    const resetValue: ExtensionSettings = {
+      ...DEFAULT_SETTINGS,
+      intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
+    };
     await storageService.set(STORAGE_KEYS.SETTINGS, resetValue);
     return resetValue;
   }

@@ -171,6 +171,57 @@ export default function App() {
           </div>
         </section>
 
+        <section className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-700">
+              Intervention &amp; Reminders
+            </span>
+            <button
+              type="button"
+              onClick={() => void openOptionsPageSafe('intervention')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600"
+            >
+              Configure
+            </button>
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+            <span className="text-slate-500">Visual reminder</span>
+            <span className="text-right font-medium text-slate-900">
+              {loading
+                ? '-'
+                : !settings.intervention.visualReminderEnabled ||
+                    settings.intervention.visualReminderType === 'none'
+                  ? 'Off'
+                  : settings.intervention.visualReminderType === 'image'
+                    ? 'Image'
+                    : settings.intervention.visualReminderType === 'quran'
+                      ? 'Quran Ayah'
+                      : 'Image + Ayah'}
+            </span>
+            <span className="text-slate-500">Sound alert</span>
+            <span className="text-right font-medium text-slate-900">
+              {loading
+                ? '-'
+                : !settings.intervention.soundEnabled ||
+                    settings.intervention.soundType === 'none'
+                  ? 'Off'
+                  : settings.intervention.soundType === 'beep'
+                    ? 'Beep'
+                    : settings.intervention.soundType === 'siren'
+                      ? 'Siren'
+                      : 'Custom audio'}
+            </span>
+            <span className="text-slate-500">Blocking mode</span>
+            <span className="text-right font-medium text-slate-900">
+              {loading
+                ? '-'
+                : settings.defaultBlockingMode === 'go_back'
+                  ? 'Go Back'
+                  : 'Block Page'}
+            </span>
+          </div>
+        </section>
+
         {activeHost && (
           <section className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
             <div className="min-w-0">

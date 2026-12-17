@@ -2,7 +2,7 @@
 
 **Kafaah Extrude Keyword** is a privacy-first, cross-browser keyword and phrase protection extension built with **WXT**, **React**, and **TypeScript**.
 
-All keyword matching, search interception, DOM scanning, and storage happen strictly on your local device. No external servers, analytics, telemetry, accounts, or AI APIs are used.
+All keyword matching, search interception, DOM scanning, media storage, Quran Ayah reminders, and sound alerts execute strictly on your local device. No external servers, analytics, telemetry, accounts, or AI APIs are used.
 
 ---
 
@@ -11,10 +11,13 @@ All keyword matching, search interception, DOM scanning, and storage happen stri
 1. **Pre-Submission Search Protection**: Detects matching keywords and phrases in recognized search fields (`input[type="search"]`, `role="searchbox"`, search forms, and `q`/`query`/`search` inputs) and intercepts `Enter` key, form `submit`, and submit-button clicks before navigation occurs—without erasing the user's input or inspecting password fields.
 2. **Semantic Webpage Content Protection**: Scans page titles and visible semantic regions (`main`, `article`, headings, paragraphs, links, video/card titles) while ignoring hidden elements, `<script>`/`<style>` tags, password inputs, and extension-owned UI.
 3. **Optimized Dynamic Content Monitoring**: Uses a debounced, `requestAnimationFrame`-scheduled `MutationObserver` to scan newly added or mutated DOM subtrees and handle single-page application (SPA) route transitions cleanly.
-4. **Two Configurable Protection Modes**:
-   - **Block Current Page** *(default)*: Mounts a closed Shadow DOM full-viewport overlay (`#kafaah-extrude-keyword-overlay-host`), pauses visible playing HTML `<video>`/`<audio>` elements, and captures page keyboard/scroll interaction.
+4. **Two Configurable Blocking Modes**:
+   - **Block Current Page** *(default)*: Mounts a closed Shadow DOM full-viewport overlay (`#kafaah-extrude-keyword-overlay-host`), pauses visible HTML `<video>`/`<audio>` elements, and captures page keyboard/scroll interaction.
    - **Go Back**: Requests per-tab history back navigation via the background navigation controller with loop prevention and automatic fallback to **Block Current Page** when history is unavailable or rejected.
-5. **Local Keyword & Whitelist Management**: Full React Popup and Options interface to manage keywords, multi-word phrases, categories, exact-hostname website exclusions, JSON import/export backups, and confirmation-guarded resets. Starts with an empty active keyword database and provides a one-click harmless test phrase (`kafaah test phrase`) for verification.
+5. **Intelligent Intervention & Reminder System** *(Phase 2)*:
+   - **Visual Reminders**: Display an uploaded local image (PNG/JPEG/WebP), a user-provided Quran Ayah card (Arabic RTL text, Bengali translation, Surah name, Surah/Ayah numbers, optional reference), or both inside the closed Shadow DOM blocking overlay. Starts with an empty Ayah collection and never invents or alters religious text.
+   - **Sound Alerts**: Optional generated warning beep, duration-capped siren, or uploaded custom audio (`WAV`/`MP3`/`OGG`) with volume, duration, cooldown, and explicit Play/Stop controls. Disabled by default.
+6. **Local Keyword & Whitelist Management**: Full React Popup and Options interface to manage keywords, multi-word phrases, categories, exact-hostname website exclusions, JSON import/export backups, and confirmation-guarded resets. Starts with an empty active keyword database and provides a one-click harmless test phrase (`kafaah test phrase`) for verification.
 
 ---
 
@@ -25,11 +28,13 @@ kafaah-extrude-keyword/
 ├── entrypoints/
 │   ├── background.ts              # WXT background service worker / script entrypoint
 │   ├── content.ts                 # WXT content script orchestrating monitors and overlay
+│   ├── offscreen/                 # Chromium MV3 offscreen document for AUDIO_PLAYBACK
 │   ├── popup/                     # Compact React browser action popup
-│   └── options/                   # Full React settings, keyword DB, whitelist, backup UI
+│   └── options/                   # Full React settings, keyword DB, intervention, whitelist, backup UI
 ├── components/
 │   ├── ui/                        # BrandMark, ToggleSwitch, ConfirmDialog
 │   ├── keyword/                   # KeywordForm, KeywordTable
+│   ├── intervention/              # VisualReminderSettings, ImageManager, QuranAyahManager, SoundAlertSettings, ReminderPreview
 │   └── protection/                # ProtectionModeSelector, WhitelistManager, DataManagementPanel
 ├── engine/
 │   ├── text-normalizer.ts         # NFKC normalization, invisible-char stripping, tokenization
@@ -37,12 +42,18 @@ kafaah-extrude-keyword/
 │   ├── phrase-matcher.ts          # Contiguous multi-word phrase matching across inline gaps
 │   ├── text-safety-engine.ts      # Browser-independent deterministic matching engine
 │   └── block-decision-engine.ts   # Action resolution, duplicate & Go-Back loop prevention
+├── intervention/
+│   ├── intervention-controller.ts # Coordinates visual reminders & sound alerts post-decision
+│   ├── intervention-types.ts      # VisualReminderPayload, AudioPlaybackStatus, execution types
+│   ├── intervention-validator.ts  # Settings clamping, binary magic-byte media checks, Ayah validation
+│   ├── visual/                    # VisualReminderService, image-reminder, quran-reminder
+│   └── audio/                     # SoundAlertService, AudioPlayer, BrowserAudioAdapter
 ├── content/
 │   ├── text-extractor.ts          # Visibility-aware DOM text extraction
 │   ├── search-monitor.ts          # Capture-phase search input and submission interception
 │   ├── page-scanner.ts            # Prioritized region scanning with element text cache
 │   ├── dom-monitor.ts             # Batched MutationObserver & SPA URL change detection
-│   └── protection-overlay.ts      # Closed Shadow DOM blocking overlay & media pause
+│   └── protection-overlay.ts      # Closed Shadow DOM blocking overlay, reminders, and audio controls
 ├── background/
 │   ├── message-handler.ts         # Runtime message router with sender validation
 │   ├── navigation-controller.ts   # Per-tab browser.tabs.goBack loop guard
@@ -50,10 +61,12 @@ kafaah-extrude-keyword/
 ├── storage/
 │   ├── storage-service.ts         # browser.storage.local wrapper & change subscriptions
 │   ├── keyword-repository.ts      # Keyword CRUD & validated JSON import/export
-│   └── settings-repository.ts     # Settings CRUD & safe hostname whitelist validation
+│   ├── settings-repository.ts     # Settings & InterventionSettings persistence, hostname whitelist
+│   ├── media-repository.ts        # IndexedDB Blob storage for images and audio files
+│   └── ayah-repository.ts         # Local storage for user-entered Quran Ayahs
 ├── browser/
 │   ├── browser-types.ts           # Runtime capability & navigation result types
-│   └── browser-adapter.ts         # Cross-browser wxt/browser API wrappers & feature detection
+│   └── browser-adapter.ts         # Cross-browser wxt/browser & feature-detected offscreen helpers
 ├── shared/
 │   ├── types.ts                   # Shared TypeScript interfaces
 │   ├── constants.ts               # Storage keys, limits, defaults, harmless test phrase
@@ -69,41 +82,30 @@ kafaah-extrude-keyword/
 
 ## Architecture Overview
 
-- **Pure Detection Engine (`engine/`)**: Zero browser APIs and zero React dependencies. Text undergoes Unicode `NFKC` normalization, invisible formatting character removal, smart quote/dash standardization, and whitespace collapsing. Word-boundary tokenization prevents substring false positives (e.g., `rope` does not match `Europe` or `ropes`), and multi-word phrases require contiguous token order without crossing sentence terminators (`.!?;:`). User inputs are never compiled into `RegExp`.
-- **Content Runtime (`content/` + `entrypoints/content.ts`)**: Runs pure TypeScript DOM modules (`SearchMonitor`, `PageScanner`, `DomMonitor`, `ProtectionOverlay`) with an in-memory cache of settings and keywords synchronized via `browser.storage.onChanged`. React is never mounted into host webpages; the blocking screen renders inside an isolated closed Shadow DOM root.
-- **Background Controller (`background/` + `entrypoints/background.ts`)**: Initializes storage defaults, routes typed runtime messages, and executes `browser.tabs.goBack` through `NavigationController` with per-tab cooldowns.
-- **Cross-Browser Layer (`browser/` + `wxt.config.ts`)**: Uses `wxt/browser` for unified promises/APIs across Chromium MV3 (Chrome, Brave, Edge) and Firefox (MV2 by default in WXT, with `browser_specific_settings.gecko` configured in `wxt.config.ts`).
+- **Detection Pipeline**: `TextSafetyEngine` detects matches → `BlockDecisionEngine` resolves `block_page` vs `go_back` (with duplicate and loop prevention) → `InterventionController` coordinates visual reminders (`VisualReminderService`) and optional sound alerts (`SoundAlertService`).
+- **Local Media Isolation**: Uploaded images and audio files are validated by MIME type, size limit (5 MB), and binary magic bytes (`PNG`, `JPEG`, `WebP`, `WAV`, `MP3`, `OGG`) and stored as `Blob`s in extension-origin IndexedDB (`MediaRepository`). Content scripts never access extension IndexedDB directly; the background controller encodes active reminder images into safe data URLs rendered inside the closed Shadow DOM overlay.
+- **Cross-Browser Audio**:
+  - **Chromium MV3 (Chrome, Brave, Edge)**: Feature-detects the `offscreen` API and creates at most one `offscreen.html` document with reason `AUDIO_PLAYBACK`.
+  - **Firefox MV2**: Uses `wxt.config.ts` without the Chromium-only `offscreen` permission and plays audio in the extension background page (`AudioContext` / `HTMLAudioElement`) via `BrowserAudioAdapter`.
+  - **Autoplay Protection**: If browser autoplay blocks automatic audio, the visual blocking screen stays active and exposes an explicit **Play sound** / **Stop sound** bar without pretending playback succeeded.
 
 ---
 
 ## Privacy & Permissions Rationale
 
-Why continuous `http://*/*` and `https://*/*` host access is declared:
-
-- Content protection extensions must inspect search fields and visible webpage text automatically across websites as the user browses, without requiring the user to manually click the extension icon on each page (`activeTab` alone only activates after a user click).
-- Host access is restricted to `http://*/*` and `https://*/*` rather than `<all_urls>`, excluding local `file://` and browser internal schemes unless explicitly expanded.
-- Requested permissions are minimal: `storage` (local keyword/settings persistence) and `tabs` (reading active tab hostname in the popup for one-click whitelisting and calling `tabs.goBack` when Go Back mode is selected).
-- No webpage content, search queries, browsing history, or keyword databases ever leave the browser.
+- **Host Access (`http://*/*`, `https://*/*`)**: Required so the extension can monitor search inputs and webpage text continuously without requiring manual toolbar clicks on every site, while excluding `file://` and internal browser pages.
+- **`storage`**: Stores keywords, settings, intervention preferences, and user-provided Quran Ayahs locally in `browser.storage.local` (large binary media stays in IndexedDB).
+- **`tabs`**: Reads active tab hostnames in the popup for one-click whitelisting and invokes `browser.tabs.goBack()` in **Go Back** mode.
+- **`offscreen`** *(Chromium MV3 only)*: Required by Chromium Manifest V3 to play Web Audio / custom alert audio from an offscreen document because MV3 service workers do not expose DOM audio APIs. Excluded from Firefox builds.
 
 ---
 
 ## Installation & Build Instructions
 
-### 1. Install Dependencies
-
 ```bash
 npm install
-```
-
-*(Running `npm install` also triggers `"postinstall": "wxt prepare"` to generate `.wxt/tsconfig.json` and WXT type definitions.)*
-
-### 2. Typecheck
-
-```bash
 npm run typecheck
 ```
-
-### 3. Build for Target Browsers
 
 | Target Browser | Build Command | Output Directory |
 |---|---|---|
@@ -113,42 +115,11 @@ npm run typecheck
 | **Mozilla Firefox** | `npm run build:firefox` | `.output/firefox-mv2` |
 | **All Targets** | `npm run build:all` | `.output/chrome-mv3`, `.output/edge-mv3`, `.output/firefox-mv2` |
 
-*(For development mode with WXT auto-reload: `npm run dev` for Chromium or `npm run dev:firefox` for Firefox.)*
-
 ---
 
-## Loading the Unpacked Extension
+## Known Limitations & Verification Status
 
-### Google Chrome
-1. Run `npm run build:chrome`.
-2. Open `chrome://extensions`.
-3. Enable **Developer mode** (top right).
-4. Click **Load unpacked** and select `.output/chrome-mv3`.
-
-### Brave
-1. Run `npm run build:brave` (reuses the Chromium MV3 build).
-2. Open `brave://extensions`.
-3. Enable **Developer mode**.
-4. Click **Load unpacked** and select `.output/chrome-mv3`.
-
-### Microsoft Edge
-1. Run `npm run build:edge`.
-2. Open `edge://extensions`.
-3. Enable **Developer mode**.
-4. Click **Load unpacked** and select `.output/edge-mv3`.
-
-### Mozilla Firefox
-1. Run `npm run build:firefox`.
-2. Open `about:debugging#/runtime/this-firefox`.
-3. Click **Load Temporary Add-on...**.
-4. Select `manifest.json` inside `.output/firefox-mv2`.
-
----
-
-## Known Limitations & Browser Notes
-
-- **Overlay Scope vs. Page Scripts**: **Block Current Page** covers the viewport with a closed Shadow DOM shield, pauses playing HTML `<video>`/`<audio>` elements, and intercepts keyboard/wheel interactions, but it does not terminate background webpage JavaScript or unrelated network requests already initiated by the page.
-- **Cross-Origin Iframes**: Content scripts operate per frame (`all_frames` is disabled by default); content inside isolated cross-origin `<iframe>` sandboxes is governed by browser frame isolation.
-- **Single-Page Application History & `Go Back`**: When **Go Back** mode is active on tabs with no previous history (`history.length <= 1`) or when a browser rejects `tabs.goBack()`, the extension automatically falls back to **Block Current Page** to prevent navigation loops.
-- **Manifest V3 Service Worker Lifecycle**: On Chromium targets, the background script runs as an ephemeral MV3 service worker, so per-tab navigation cooldown caches live in memory for active worker lifetimes while all durable state lives in `browser.storage.local`.
-- **Verification Status**: Source files and configuration have been authored for WXT + React + TypeScript, but package installation, TypeScript typechecking, WXT target builds, and live browser testing have not yet been executed in this workspace.
+- **Overlay Scope vs. Page Scripts**: **Block Current Page** isolates the viewport in a closed Shadow DOM overlay, pauses playing `<video>`/`<audio>`, and blocks keyboard/wheel events, but does not terminate background webpage JavaScript.
+- **Host CSP `img-src`**: Some websites enforce strict Content-Security-Policy `img-src` rules that block `data:` image URIs even inside Shadow DOM; `ProtectionOverlay` catches image `error` events and shows a clear fallback notice without affecting page blocking.
+- **Autoplay Restrictions**: Unattended background sound playback may be blocked by browser autoplay policies until the user interacts with **Play sound** or extension UI.
+- **Verification Status**: Source files and configuration have been written, but `npm install`, `npm run typecheck`, `npm run build:*`, and live browser testing across Chrome, Brave, Edge, and Firefox have not yet been executed in this environment.

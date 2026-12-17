@@ -1,4 +1,21 @@
-import type { DetectionResult, ExtensionSettings, KeywordEntry } from './types';
+import type {
+  AudioPlaybackStatus,
+  InterventionExecutionResult,
+  VisualReminderPayload,
+} from '../intervention/intervention-types';
+import type {
+  DetectionResult,
+  ExtensionSettings,
+  KeywordEntry,
+  SoundAlertType,
+} from './types';
+
+export type OptionsSectionId =
+  | 'general'
+  | 'keywords'
+  | 'intervention'
+  | 'whitelist'
+  | 'backup';
 
 export type ExtensionMessage =
   | {
@@ -13,6 +30,32 @@ export type ExtensionMessage =
       };
     }
   | {
+      type: 'EXECUTE_INTERVENTION';
+      payload: {
+        detection: DetectionResult;
+        action: 'block_page' | 'go_back';
+        url: string;
+        documentKey: string;
+        triggerAudio: boolean;
+      };
+    }
+  | {
+      type: 'GET_VISUAL_REMINDER';
+    }
+  | {
+      type: 'REQUEST_PLAY_SOUND';
+      payload?: {
+        forceBypassCooldown?: boolean;
+        overrideType?: SoundAlertType;
+        overrideVolume?: number;
+        overrideDuration?: number;
+        overrideAudioId?: string;
+      };
+    }
+  | {
+      type: 'REQUEST_STOP_SOUND';
+    }
+  | {
       type: 'REQUEST_GO_BACK';
       payload: {
         detection: DetectionResult;
@@ -23,7 +66,7 @@ export type ExtensionMessage =
   | {
       type: 'OPEN_OPTIONS_PAGE';
       payload?: {
-        section?: 'general' | 'keywords' | 'whitelist' | 'backup';
+        section?: OptionsSectionId;
       };
     }
   | {
@@ -32,6 +75,18 @@ export type ExtensionMessage =
         settings: ExtensionSettings;
         keywords: KeywordEntry[];
       };
+    }
+  | {
+      type: 'OFFSCREEN_PLAY_AUDIO';
+      payload: {
+        soundType: Exclude<SoundAlertType, 'none'>;
+        volume: number;
+        durationSeconds: number;
+        audioId?: string;
+      };
+    }
+  | {
+      type: 'OFFSCREEN_STOP_AUDIO';
     };
 
 export interface MessageSuccessResponse<T = undefined> {
@@ -58,3 +113,7 @@ export interface ProtectionStateResponseData {
   settings: ExtensionSettings;
   keywords: KeywordEntry[];
 }
+
+export type ExecuteInterventionResponseData = InterventionExecutionResult;
+export type VisualReminderResponseData = VisualReminderPayload;
+export type SoundStatusResponseData = AudioPlaybackStatus;

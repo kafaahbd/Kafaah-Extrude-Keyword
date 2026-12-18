@@ -76,6 +76,17 @@ function isValidExtensionMessage(raw: unknown): raw is ExtensionMessage {
   return typeof candidate.type === 'string';
 }
 
+export async function handleExtensionMessage(
+  rawMessage: unknown,
+  senderTabId: number | undefined,
+  senderWindowId: number | undefined
+): Promise<MessageResponse<unknown>> {
+  if (!isValidExtensionMessage(rawMessage)) {
+    return { ok: false, error: 'Malformed extension message.' };
+  }
+  return routeMessage(rawMessage, senderTabId, senderWindowId);
+}
+
 async function routeMessage(
   message: ExtensionMessage,
   senderTabId: number | undefined,
@@ -199,6 +210,26 @@ async function routeMessage(
       };
     }
 
+    case 'RECORD_LOCK_DIAGNOSTIC': {
+      const settings = await settingsRepository.getSettings();
+      protectionLockController.setDiagnosticsEnabled(settings.diagnosticsEnabled);
+      if (settings.diagnosticsEnabled && typeof message.payload?.stage === 'string') {
+        protectionLockController.recordExternalDiagnostic(message.payload.stage, {
+          traceId: message.payload.attemptId,
+          attemptId: message.payload.attemptId,
+          action: message.payload.action,
+          reason: message.payload.reason,
+          errorCode: message.payload.errorCode,
+          ok: message.payload.ok,
+          tabId: senderTabId,
+          windowId: senderWindowId,
+          pageVisible: message.payload.pageVisible,
+          windowHasFocus: message.payload.windowHasFocus,
+        });
+      }
+      return { ok: true, data: undefined };
+    }
+
     case 'GET_BUILT_IN_PROTECTION_STATUS': {
       const settings = await settingsRepository.getSettings();
       const status: BuiltInProtectionStatusResponseData =
@@ -267,38 +298,50 @@ async function routeMessage(
     }
 
     case 'REGISTER_FOREGROUND_LOCK_VIEW': {
+      if (typeof message.payload?.attemptId !== 'string' || !message.payload.attemptId.trim()) {
+        return { ok: false, error: 'Missing protection lock attempt ID.' };
+      }
       const res = await protectionLockController.registerLockView({
-        attemptId: message.payload.attemptId,
+        attemptId: message.payload.attemptId.trim(),
         senderTabId,
         senderWindowId,
-        pageVisible: message.payload.pageVisible,
-        windowHasFocus: message.payload.windowHasFocus,
+        pageVisible: Boolean(message.payload.pageVisible),
+        windowHasFocus: Boolean(message.payload.windowHasFocus),
       });
       return toForegroundResponse(res);
     }
 
     case 'FOREGROUND_LOCK_HEARTBEAT': {
+      if (typeof message.payload?.attemptId !== 'string' || !message.payload.attemptId.trim()) {
+        return { ok: false, error: 'Missing protection lock attempt ID.' };
+      }
       const res = await protectionLockController.processHeartbeat({
-        attemptId: message.payload.attemptId,
+        attemptId: message.payload.attemptId.trim(),
         senderTabId,
         senderWindowId,
-        pageVisible: message.payload.pageVisible,
-        windowHasFocus: message.payload.windowHasFocus,
+        pageVisible: Boolean(message.payload.pageVisible),
+        windowHasFocus: Boolean(message.payload.windowHasFocus),
       });
       return toForegroundResponse(res);
     }
 
     case 'FOREGROUND_LOCK_INTERRUPTED': {
+      if (typeof message.payload?.attemptId !== 'string' || !message.payload.attemptId.trim()) {
+        return { ok: false, error: 'Missing protection lock attempt ID.' };
+      }
       const res = await protectionLockController.handlePageInterrupted(
-        message.payload.attemptId,
+        message.payload.attemptId.trim(),
         message.payload.reason
       );
       return toForegroundResponse(res);
     }
 
     case 'RETRY_FOREGROUND_LOCK_ATTEMPT': {
+      if (typeof message.payload?.attemptId !== 'string' || !message.payload.attemptId.trim()) {
+        return { ok: false, error: 'Missing protection lock attempt ID to restart.' };
+      }
       const res = await protectionLockController.retryForegroundAttempt({
-        attemptId: message.payload.attemptId,
+        attemptId: message.payload.attemptId.trim(),
         senderTabId,
         senderWindowId,
         pageVisible: message.payload.pageVisible,
@@ -308,8 +351,11 @@ async function routeMessage(
     }
 
     case 'CANCEL_FOREGROUND_LOCK_ATTEMPT': {
+      if (typeof message.payload?.attemptId !== 'string' || !message.payload.attemptId.trim()) {
+        return { ok: false, error: 'Missing protection lock attempt ID to cancel.' };
+      }
       const res = await protectionLockController.cancelForegroundAttempt(
-        message.payload.attemptId
+        message.payload.attemptId.trim()
       );
       return toForegroundResponse(res);
     }

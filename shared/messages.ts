@@ -3,7 +3,7 @@ import type {
   InterventionExecutionResult,
   VisualReminderPayload,
 } from '../intervention/intervention-types';
-import type { DiagnosticSnapshot } from './diagnostics';
+import type { DiagnosticSnapshot, DiagnosticStage } from './diagnostics';
 import type {
   BuiltInProtectionStatus,
   DetectionResult,
@@ -131,6 +131,19 @@ export type ExtensionMessage =
     }
   | {
       type: 'GET_LOCK_DIAGNOSTICS';
+    }
+  | {
+      type: 'RECORD_LOCK_DIAGNOSTIC';
+      payload: {
+        stage: DiagnosticStage;
+        attemptId?: string;
+        action?: string;
+        reason?: string;
+        errorCode?: string;
+        ok?: boolean;
+        pageVisible?: boolean;
+        windowHasFocus?: boolean;
+      };
     }
   | {
       type: 'GET_BUILT_IN_PROTECTION_STATUS';

@@ -3,12 +3,15 @@ import { isExtensionContextValid } from '../browser/browser-adapter';
 import { FOREGROUND_LOCK_LIMITS, STORAGE_KEYS } from '../shared/constants';
 import {
   DiagnosticRecorder,
+  type DiagnosticRecordInput,
   type DiagnosticSnapshot,
+  type DiagnosticStage,
 } from '../shared/diagnostics';
 import type {
   ExtensionSettings,
   ForegroundLockAttempt,
   ForegroundLockInvalidationReason,
+  ForegroundLockLifecycleState,
   ForegroundLockPublicState,
   KeywordEntry,
   PendingDelayPolicyPatch,
@@ -52,6 +55,29 @@ function generateSessionToken(): string {
     return `sess_${crypto.randomUUID()}`;
   }
   return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function isProvisionalLaunchUrl(url: string | undefined): boolean {
+  if (typeof url !== 'string') {
+    return true;
+  }
+  const normalized = url.trim().toLowerCase();
+  return normalized === '' || normalized === 'about:blank';
+}
+
+export function getAttemptLifecycleState(
+  attempt: ForegroundLockAttempt
+): ForegroundLockLifecycleState {
+  if (attempt.lifecycleState) {
+    return attempt.lifecycleState;
+  }
+  if (attempt.status === 'active') {
+    if (attempt.foregroundStartedAt !== null) {
+      return 'foreground_active';
+    }
+    return typeof attempt.tabId === 'number' ? 'registering' : 'launching';
+  }
+  return attempt.status;
 }
 
 export function isLockPageUrlForAttempt(url: string | undefined, attemptId?: string): boolean {
@@ -104,11 +130,13 @@ const DEFAULT_TAB_WINDOW_ADAPTER: TabWindowMonitorAdapter = {
       ) {
         await browser.windows.update(created.windowId, { focused: true }).catch(() => {});
       }
+      const pendingUrl = (created as { pendingUrl?: string }).pendingUrl;
       return {
         id: created.id,
         windowId: created.windowId ?? FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE,
         active: Boolean(created.active),
-        url: created.url ?? url,
+        url: typeof created.url === 'string' ? created.url : undefined,
+        ...(typeof pendingUrl === 'string' ? { pendingUrl } : {}),
       };
     } catch {
       return null;
@@ -130,11 +158,13 @@ const DEFAULT_TAB_WINDOW_ADAPTER: TabWindowMonitorAdapter = {
       ) {
         await browser.windows.update(updated.windowId, { focused: true }).catch(() => {});
       }
+      const pendingUrl = (updated as { pendingUrl?: string }).pendingUrl;
       return {
         id: updated.id,
         windowId: updated.windowId ?? FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE,
         active: Boolean(updated.active),
-        url: updated.url ?? url,
+        url: typeof updated.url === 'string' ? updated.url : undefined,
+        ...(typeof pendingUrl === 'string' ? { pendingUrl } : {}),
       };
     } catch {
       return null;
@@ -175,11 +205,13 @@ const DEFAULT_TAB_WINDOW_ADAPTER: TabWindowMonitorAdapter = {
       if (typeof tab?.id !== 'number') {
         return null;
       }
+      const pendingUrl = (tab as { pendingUrl?: string }).pendingUrl;
       return {
         id: tab.id,
         windowId: tab.windowId ?? FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE,
         active: Boolean(tab.active),
         url: tab.url,
+        ...(typeof pendingUrl === 'string' ? { pendingUrl } : {}),
       };
     } catch {
       return null;
@@ -272,6 +304,7 @@ export interface ProtectionLockControllerDependencies {
   setTimeoutFn?: (fn: () => void, ms: number) => number;
   clearTimeoutFn?: (id: number) => void;
   windowFocusGraceMs?: number;
+  launchGraceMs?: number;
   diagnostics?: DiagnosticRecorder;
 }
 
@@ -284,6 +317,7 @@ export class ProtectionLockController {
   private readonly setTimeoutFn: (fn: () => void, ms: number) => number;
   private readonly clearTimeoutFn: (id: number) => void;
   private readonly windowFocusGraceMs: number;
+  private readonly launchGraceMs: number;
   private readonly diagnostics: DiagnosticRecorder;
   private readonly hasCustomDiagnostics: boolean;
   private readonly runtimeBootId: string;
@@ -292,6 +326,12 @@ export class ProtectionLockController {
   private lastNotifications: string[] = [];
   private windowFocusGraceTimer: number | null = null;
   private windowFocusGraceAttemptId: string | null = null;
+  private launchSettlementTimer: number | null = null;
+  private launchSettlementAttemptId: string | null = null;
+  private pendingObsoleteTabCloses = new Map<
+    string,
+    { tabId: number; attemptId: string }
+  >();
 
   constructor(deps: ProtectionLockControllerDependencies = {}) {
     this.scheduler = deps.scheduler ?? protectionLockScheduler;
@@ -312,6 +352,10 @@ export class ProtectionLockController {
     this.windowFocusGraceMs = Math.max(
       0,
       deps.windowFocusGraceMs ?? FOREGROUND_LOCK_LIMITS.WINDOW_FOCUS_GRACE_MS
+    );
+    this.launchGraceMs = Math.max(
+      0,
+      deps.launchGraceMs ?? FOREGROUND_LOCK_LIMITS.LAUNCH_SETTLEMENT_GRACE_MS
     );
     this.hasCustomDiagnostics = Boolean(deps.diagnostics);
     this.diagnostics = deps.diagnostics ?? new DiagnosticRecorder(100);
@@ -338,12 +382,21 @@ export class ProtectionLockController {
     this.diagnostics.setEnabled(enabled);
   }
 
+  recordExternalDiagnostic(
+    stage: DiagnosticStage,
+    input?: DiagnosticRecordInput
+  ): void {
+    this.diagnostics.record(stage, input);
+  }
+
   getLockDiagnosticsSnapshot(): DiagnosticSnapshot {
     return this.diagnostics.getSnapshot();
   }
 
   dispose(): void {
     this.clearWindowFocusGrace();
+    this.clearLaunchSettlementTimer();
+    this.pendingObsoleteTabCloses.clear();
   }
 
   getScheduler(): ProtectionLockScheduler {
@@ -354,6 +407,22 @@ export class ProtectionLockController {
     const copy = [...this.lastNotifications];
     this.lastNotifications = [];
     return copy;
+  }
+
+  private clearLaunchSettlementTimer(): void {
+    if (this.launchSettlementTimer !== null) {
+      this.clearTimeoutFn(this.launchSettlementTimer);
+      this.launchSettlementTimer = null;
+    }
+    this.launchSettlementAttemptId = null;
+  }
+
+  private scheduleLaunchSettlementTimer(attemptId: string): void {
+    this.clearLaunchSettlementTimer();
+    this.launchSettlementAttemptId = attemptId;
+    this.launchSettlementTimer = this.setTimeoutFn(() => {
+      void this.verifyLaunchSettlementAfterDeadline(attemptId);
+    }, Math.max(10, this.launchGraceMs));
   }
 
   private clearWindowFocusGrace(restoredAttemptId?: string): void {
@@ -371,6 +440,7 @@ export class ProtectionLockController {
     if (wasPendingForAttempt && restoredAttemptId) {
       this.diagnostics.record('lock_focus_restored', {
         traceId: restoredAttemptId,
+        attemptId: restoredAttemptId,
         reason: 'owning_window_focused',
       });
     }
@@ -410,6 +480,24 @@ export class ProtectionLockController {
     return { token: next, isFreshBrowserSession: true };
   }
 
+  private isWithinLaunchSettlement(
+    attempt: ForegroundLockAttempt,
+    now: number
+  ): boolean {
+    if (attempt.status !== 'active') {
+      return false;
+    }
+    const lifecycle = getAttemptLifecycleState(attempt);
+    if (lifecycle === 'foreground_active' || attempt.foregroundStartedAt !== null) {
+      return false;
+    }
+    const deadline =
+      typeof attempt.launchDeadlineAt === 'number'
+        ? attempt.launchDeadlineAt
+        : attempt.createdAt + this.launchGraceMs;
+    return now <= deadline;
+  }
+
   private toPublicState(
     attempt: ForegroundLockAttempt | null,
     protectionEnabled: boolean
@@ -423,6 +511,7 @@ export class ProtectionLockController {
       };
     }
 
+    const lifecycleState = getAttemptLifecycleState(attempt);
     const remainingMs =
       attempt.status === 'active'
         ? Math.max(0, attempt.requiredDurationMs - attempt.verifiedElapsedMs)
@@ -434,7 +523,11 @@ export class ProtectionLockController {
       attempt,
       protectionEnabled,
       remainingMs,
-      isCountingDown: attempt.status === 'active' && attempt.foregroundStartedAt !== null,
+      isCountingDown:
+        attempt.status === 'active' &&
+        lifecycleState === 'foreground_active' &&
+        attempt.foregroundStartedAt !== null,
+      lifecycleState,
     };
   }
 
@@ -504,10 +597,15 @@ export class ProtectionLockController {
     }
 
     this.clearWindowFocusGrace();
+    if (this.launchSettlementAttemptId === current.attemptId) {
+      this.clearLaunchSettlementTimer();
+    }
+    this.pendingObsoleteTabCloses.delete(current.attemptId);
 
     const invalidated: ForegroundLockAttempt = {
       ...current,
       status: 'invalidated',
+      lifecycleState: 'invalidated',
       invalidationReason: reason,
       verifiedElapsedMs: 0,
       foregroundStartedAt: null,
@@ -518,8 +616,20 @@ export class ProtectionLockController {
 
     this.diagnostics.record('lock_invalidated', {
       traceId: current.attemptId,
+      attemptId: current.attemptId,
       action: current.actionType,
       reason,
+      tabId: current.tabId,
+      windowId: current.windowId,
+      ok: false,
+    });
+    this.diagnostics.record('lock_attempt_invalidated', {
+      traceId: current.attemptId,
+      attemptId: current.attemptId,
+      action: current.actionType,
+      reason,
+      tabId: current.tabId,
+      windowId: current.windowId,
       ok: false,
     });
 
@@ -533,13 +643,15 @@ export class ProtectionLockController {
 
   private async checkTabAndWindowStatus(
     tabId: number,
-    attemptId: string
+    attemptId: string,
+    options?: { allowProvisionalBlankUrl?: boolean }
   ): Promise<
     | {
         ok: true;
         tab: TabStateInfo;
         win: WindowStateInfo | null;
         windowFocusedVerified: boolean;
+        urlSettled: boolean;
       }
     | { ok: false; reason: ForegroundLockInvalidationReason }
   > {
@@ -547,9 +659,24 @@ export class ProtectionLockController {
     if (!tab) {
       return { ok: false, reason: 'tab_closed' };
     }
-    if (tab.url && !isLockPageUrlForAttempt(tab.url, attemptId)) {
+
+    if (
+      typeof tab.pendingUrl === 'string' &&
+      !isProvisionalLaunchUrl(tab.pendingUrl) &&
+      !isLockPageUrlForAttempt(tab.pendingUrl, attemptId)
+    ) {
       return { ok: false, reason: 'tab_navigated' };
     }
+
+    const urlSettled = Boolean(tab.url && isLockPageUrlForAttempt(tab.url, attemptId));
+    if (!urlSettled) {
+      if (options?.allowProvisionalBlankUrl && isProvisionalLaunchUrl(tab.url)) {
+        // Transient about:blank / empty URL during initial tab creation; not settled yet.
+      } else {
+        return { ok: false, reason: 'tab_navigated' };
+      }
+    }
+
     if (!tab.active) {
       return { ok: false, reason: 'tab_switched' };
     }
@@ -562,7 +689,41 @@ export class ProtectionLockController {
       tab,
       win,
       windowFocusedVerified: true,
+      urlSettled,
     };
+  }
+
+  private async verifyLaunchSettlementAfterDeadline(attemptId: string): Promise<void> {
+    await this.withExecutionLock(async () => {
+      this.launchSettlementTimer = null;
+      if (this.launchSettlementAttemptId !== attemptId) {
+        return;
+      }
+      this.launchSettlementAttemptId = null;
+
+      const now = this.nowProvider();
+      const state = await foregroundLockRepository.getState();
+      const active = state.activeAttempt;
+      if (!active || active.status !== 'active' || active.attemptId !== attemptId) {
+        return;
+      }
+
+      if (
+        getAttemptLifecycleState(active) === 'foreground_active' ||
+        active.foregroundStartedAt !== null
+      ) {
+        return;
+      }
+
+      if (typeof active.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
+        const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId, {
+          allowProvisionalBlankUrl: false,
+        });
+        if (!check.ok) {
+          await this.invalidateAttemptInternal(state, check.reason, now);
+        }
+      }
+    });
   }
 
   private async invalidateIfStaleOnCheck(
@@ -583,9 +744,16 @@ export class ProtectionLockController {
       return res.state;
     }
 
+    const withinLaunchGrace = this.isWithinLaunchSettlement(active, now);
+
     if (typeof active.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
-      const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId);
+      const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId, {
+        allowProvisionalBlankUrl: withinLaunchGrace,
+      });
       if (!check.ok) {
+        if (withinLaunchGrace && check.reason === 'window_unfocused') {
+          return state;
+        }
         const res = await this.invalidateAttemptInternal(state, check.reason, now);
         return res.state;
       }
@@ -718,12 +886,16 @@ export class ProtectionLockController {
     keywordPatch?: PendingKeywordPatch;
     delayPolicyPatch?: PendingDelayPolicyPatch;
     requiredDurationMinutes: number;
-    reuseTabId?: number;
+    obsoleteTabToClose?: { tabId: number; attemptId: string };
+    restoreOnLaunchFailure?: ForegroundLockAttempt;
   }): Promise<{
+    ok: boolean;
     duplicate: boolean;
     attempt: ForegroundLockAttempt;
+    error?: string;
   }> {
     const now = this.nowProvider();
+    const monoNow = this.monotonicNowProvider();
     const { token } = await this.ensureSessionToken();
     const currentState = await foregroundLockRepository.getState();
     let existingActive = currentState.activeAttempt;
@@ -738,33 +910,46 @@ export class ProtectionLockController {
       existingActive &&
       existingActive.status === 'active' &&
       existingActive.actionType === params.actionType &&
-      (existingActive.targetId ?? '') === (params.targetId ?? '') &&
-      typeof existingActive.tabId === 'number'
+      (existingActive.targetId ?? '') === (params.targetId ?? '')
     ) {
-      await this.tabWindowAdapter.focusTabAndWindow(
-        existingActive.tabId,
-        existingActive.windowId
-      );
-      return { duplicate: true, attempt: existingActive };
+      if (typeof existingActive.tabId === 'number') {
+        await this.tabWindowAdapter.focusTabAndWindow(
+          existingActive.tabId,
+          existingActive.windowId
+        );
+        return { ok: true, duplicate: true, attempt: existingActive };
+      }
+      if (!this.tabWindowAdapter.isSupported()) {
+        return { ok: true, duplicate: true, attempt: existingActive };
+      }
     }
 
-    let tabIdToReuse = params.reuseTabId;
     const nextHistory = [...currentState.history];
+    let obsoleteTabCandidate = params.obsoleteTabToClose;
 
-    if (existingActive) {
-      if (existingActive.status === 'active') {
-        const superseded: ForegroundLockAttempt = {
-          ...existingActive,
-          status: 'superseded',
-          verifiedElapsedMs: 0,
-          foregroundStartedAt: null,
-          lastHeartbeatAt: null,
-          lastHeartbeatPerfMs: null,
-          invalidatedAt: now,
-        };
-        nextHistory.unshift(superseded);
-        if (tabIdToReuse === undefined && typeof existingActive.tabId === 'number') {
-          tabIdToReuse = existingActive.tabId;
+    if (existingActive && existingActive.status === 'active') {
+      const superseded: ForegroundLockAttempt = {
+        ...existingActive,
+        status: 'superseded',
+        lifecycleState: 'superseded',
+        verifiedElapsedMs: 0,
+        foregroundStartedAt: null,
+        lastHeartbeatAt: null,
+        lastHeartbeatPerfMs: null,
+        invalidatedAt: now,
+      };
+      nextHistory.unshift(superseded);
+      if (
+        !obsoleteTabCandidate &&
+        typeof existingActive.tabId === 'number' &&
+        this.tabWindowAdapter.isSupported()
+      ) {
+        const oldTab = await this.tabWindowAdapter.getTab(existingActive.tabId);
+        if (oldTab && isLockPageUrlForAttempt(oldTab.url, existingActive.attemptId)) {
+          obsoleteTabCandidate = {
+            tabId: oldTab.id,
+            attemptId: existingActive.attemptId,
+          };
         }
       }
     }
@@ -772,18 +957,20 @@ export class ProtectionLockController {
     const attemptId = generateAttemptId();
     const lockUrl = this.tabWindowAdapter.getLockPageUrl(attemptId);
     const requiredDurationMs = Math.max(1, params.requiredDurationMinutes) * 60_000;
+    const launchDeadlineAt = now + this.launchGraceMs;
 
-    let openedTab: TabStateInfo | null = null;
-    if (this.tabWindowAdapter.isSupported()) {
-      if (typeof tabIdToReuse === 'number') {
-        openedTab = await this.tabWindowAdapter.updateLockTab(tabIdToReuse, lockUrl);
-      }
-      if (!openedTab) {
-        openedTab = await this.tabWindowAdapter.createLockTab(lockUrl);
-      }
-    }
+    this.clearWindowFocusGrace();
+    this.clearLaunchSettlementTimer();
 
-    const attempt: ForegroundLockAttempt = {
+    this.diagnostics.record('lock_launch_started', {
+      traceId: attemptId,
+      attemptId,
+      action: params.actionType,
+      count: Math.round(requiredDurationMs / 1000),
+      ok: true,
+    });
+
+    const launchingAttempt: ForegroundLockAttempt = {
       attemptId,
       actionType: params.actionType,
       ...(params.targetId ? { targetId: params.targetId } : {}),
@@ -793,30 +980,141 @@ export class ProtectionLockController {
       requiredDurationMs,
       verifiedElapsedMs: 0,
       status: 'active',
-      ...(openedTab ? { tabId: openedTab.id, windowId: openedTab.windowId } : {}),
+      lifecycleState: 'launching',
+      launchDeadlineAt,
       lockUrl,
       browserSessionToken: token,
       runtimeBootId: this.runtimeBootId,
       createdAt: now,
+      createdPerfMs: monoNow,
       foregroundStartedAt: null,
       lastHeartbeatAt: null,
       lastHeartbeatPerfMs: null,
     };
 
-    this.clearWindowFocusGrace();
+    const persistedHistory = nextHistory.filter((h) => h.attemptId !== attemptId);
     await foregroundLockRepository.setState({
-      activeAttempt: attempt,
-      history: nextHistory.filter((h) => h.attemptId !== attempt.attemptId),
+      activeAttempt: launchingAttempt,
+      history: persistedHistory,
     });
 
-    this.diagnostics.record('lock_attempt_started', {
-      traceId: attempt.attemptId,
-      action: attempt.actionType,
-      count: Math.round(attempt.requiredDurationMs / 1000),
+    this.diagnostics.record('lock_attempt_persisted', {
+      traceId: attemptId,
+      attemptId,
+      action: params.actionType,
       ok: true,
     });
 
-    return { duplicate: false, attempt };
+    if (this.tabWindowAdapter.isSupported()) {
+      this.diagnostics.record('lock_tab_creation_started', {
+        traceId: attemptId,
+        attemptId,
+        action: params.actionType,
+      });
+
+      const openedTab = await this.tabWindowAdapter.createLockTab(lockUrl);
+      if (!openedTab) {
+        this.diagnostics.record('lock_launch_failed', {
+          traceId: attemptId,
+          attemptId,
+          action: params.actionType,
+          errorCode: 'tab_creation_failed',
+          ok: false,
+        });
+
+        const failedAttempt: ForegroundLockAttempt = {
+          ...launchingAttempt,
+          status: 'invalidated',
+          lifecycleState: 'invalidated',
+          invalidationReason: 'tab_closed',
+          invalidatedAt: now,
+        };
+
+        if (params.restoreOnLaunchFailure) {
+          await foregroundLockRepository.setState({
+            activeAttempt: params.restoreOnLaunchFailure,
+            history: [
+              failedAttempt,
+              ...persistedHistory.filter(
+                (h) => h.attemptId !== params.restoreOnLaunchFailure?.attemptId
+              ),
+            ],
+          });
+        } else {
+          await foregroundLockRepository.setState({
+            activeAttempt: failedAttempt,
+            history: [failedAttempt, ...persistedHistory],
+          });
+        }
+
+        return {
+          ok: false,
+          duplicate: false,
+          attempt: params.restoreOnLaunchFailure ?? failedAttempt,
+          error:
+            'Unable to open the Protection Lock tab. Existing protection remains active.',
+        };
+      }
+
+      this.diagnostics.record('lock_tab_creation_completed', {
+        traceId: attemptId,
+        attemptId,
+        action: params.actionType,
+        tabId: openedTab.id,
+        windowId: openedTab.windowId,
+        tabActive: openedTab.active,
+        ok: true,
+      });
+
+      await this.tabWindowAdapter.focusTabAndWindow(openedTab.id, openedTab.windowId);
+      this.diagnostics.record('lock_window_focus_requested', {
+        traceId: attemptId,
+        attemptId,
+        action: params.actionType,
+        tabId: openedTab.id,
+        windowId: openedTab.windowId,
+      });
+
+      const registeringAttempt: ForegroundLockAttempt = {
+        ...launchingAttempt,
+        lifecycleState: 'registering',
+        tabId: openedTab.id,
+        windowId: openedTab.windowId,
+      };
+
+      await foregroundLockRepository.setState({
+        activeAttempt: registeringAttempt,
+        history: persistedHistory,
+      });
+
+      if (obsoleteTabCandidate && obsoleteTabCandidate.tabId !== openedTab.id) {
+        this.pendingObsoleteTabCloses.set(attemptId, obsoleteTabCandidate);
+      }
+
+      this.scheduleLaunchSettlementTimer(attemptId);
+
+      this.diagnostics.record('lock_attempt_started', {
+        traceId: attemptId,
+        attemptId,
+        action: params.actionType,
+        tabId: openedTab.id,
+        windowId: openedTab.windowId,
+        count: Math.round(requiredDurationMs / 1000),
+        ok: true,
+      });
+
+      return { ok: true, duplicate: false, attempt: registeringAttempt };
+    }
+
+    this.diagnostics.record('lock_attempt_started', {
+      traceId: attemptId,
+      attemptId,
+      action: params.actionType,
+      count: Math.round(requiredDurationMs / 1000),
+      ok: true,
+    });
+
+    return { ok: true, duplicate: false, attempt: launchingAttempt };
   }
 
   async focusForegroundLockTab(
@@ -840,10 +1138,17 @@ export class ProtectionLockController {
       if (typeof target.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
         const existingTab = await this.tabWindowAdapter.getTab(target.tabId);
         if (existingTab) {
-          await this.tabWindowAdapter.focusTabAndWindow(
+          const focused = await this.tabWindowAdapter.focusTabAndWindow(
             existingTab.id,
             existingTab.windowId
           );
+          if (!focused) {
+            return this.buildForegroundActionResult({
+              ok: false,
+              attempt: target,
+              error: 'Unable to focus the Protection Lock tab.',
+            });
+          }
           return this.buildForegroundActionResult({
             ok: true,
             attempt: target,
@@ -890,6 +1195,11 @@ export class ProtectionLockController {
             attempt: updatedTarget,
           });
         }
+        return this.buildForegroundActionResult({
+          ok: false,
+          attempt: target,
+          error: 'Unable to open the Protection Lock tab.',
+        });
       }
 
       return this.buildForegroundActionResult({
@@ -938,6 +1248,14 @@ export class ProtectionLockController {
           : state.history.find((item) => item.attemptId === params.attemptId) ?? null;
 
       if (!target) {
+        this.diagnostics.record('lock_registration_rejected', {
+          traceId: params.attemptId,
+          attemptId: params.attemptId,
+          reason: 'attempt_not_found',
+          tabId: params.senderTabId,
+          windowId: params.senderWindowId,
+          ok: false,
+        });
         return this.buildForegroundActionResult({
           ok: false,
           attempt: null,
@@ -946,6 +1264,15 @@ export class ProtectionLockController {
       }
 
       if (target.status !== 'active' || state.activeAttempt?.attemptId !== target.attemptId) {
+        this.diagnostics.record('lock_registration_rejected', {
+          traceId: target.attemptId,
+          attemptId: target.attemptId,
+          action: target.actionType,
+          reason: target.status,
+          tabId: params.senderTabId,
+          windowId: params.senderWindowId,
+          ok: false,
+        });
         return this.buildForegroundActionResult({
           ok: true,
           attempt: target,
@@ -954,6 +1281,13 @@ export class ProtectionLockController {
 
       const { token } = await this.ensureSessionToken();
       if (target.browserSessionToken !== token) {
+        this.diagnostics.record('lock_registration_rejected', {
+          traceId: target.attemptId,
+          attemptId: target.attemptId,
+          action: target.actionType,
+          reason: 'session_invalidated',
+          ok: false,
+        });
         const res = await this.invalidateAttemptInternal(
           state,
           'session_invalidated',
@@ -967,6 +1301,15 @@ export class ProtectionLockController {
         typeof params.senderTabId === 'number' &&
         target.tabId !== params.senderTabId
       ) {
+        this.diagnostics.record('lock_registration_rejected', {
+          traceId: target.attemptId,
+          attemptId: target.attemptId,
+          action: target.actionType,
+          reason: 'tab_mismatch',
+          tabId: params.senderTabId,
+          windowId: params.senderWindowId,
+          ok: false,
+        });
         return this.buildForegroundActionResult({
           ok: false,
           attempt: target,
@@ -976,13 +1319,35 @@ export class ProtectionLockController {
 
       const boundTabId = target.tabId ?? params.senderTabId;
       const boundWindowId = target.windowId ?? params.senderWindowId;
+      const withinLaunchGrace = this.isWithinLaunchSettlement(target, now);
       let authoritativeWindowFocused = false;
+      let tabActiveVerified: boolean | undefined;
+      let winFocusedVerified: boolean | undefined;
 
       if (typeof boundTabId === 'number' && this.tabWindowAdapter.isSupported()) {
-        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId);
+        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId, {
+          allowProvisionalBlankUrl: withinLaunchGrace,
+        });
         if (!check.ok) {
+          if (withinLaunchGrace && check.reason === 'window_unfocused') {
+            return this.buildForegroundActionResult({ ok: true, attempt: target });
+          }
+          this.diagnostics.record('lock_registration_rejected', {
+            traceId: target.attemptId,
+            attemptId: target.attemptId,
+            action: target.actionType,
+            reason: check.reason,
+            tabId: boundTabId,
+            windowId: boundWindowId,
+            ok: false,
+          });
           const res = await this.invalidateAttemptInternal(state, check.reason, now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+        }
+        tabActiveVerified = check.tab.active;
+        winFocusedVerified = Boolean(check.win?.focused);
+        if (!check.urlSettled) {
+          return this.buildForegroundActionResult({ ok: true, attempt: target });
         }
         authoritativeWindowFocused = check.windowFocusedVerified && check.tab.active;
       }
@@ -999,8 +1364,13 @@ export class ProtectionLockController {
         if (authoritativeWindowFocused) {
           this.diagnostics.record('lock_blur_ignored_same_window', {
             traceId: target.attemptId,
+            attemptId: target.attemptId,
             action: target.actionType,
             reason: 'register_same_window_focused',
+            pageVisible: params.pageVisible,
+            windowHasFocus: params.windowHasFocus,
+            tabActive: tabActiveVerified,
+            winFocused: winFocusedVerified,
             ok: true,
           });
         } else {
@@ -1013,9 +1383,26 @@ export class ProtectionLockController {
       }
 
       this.clearWindowFocusGrace(target.attemptId);
+      if (this.launchSettlementAttemptId === target.attemptId) {
+        this.clearLaunchSettlementTimer();
+      }
+
+      this.diagnostics.record('lock_window_focus_settled', {
+        traceId: target.attemptId,
+        attemptId: target.attemptId,
+        action: target.actionType,
+        tabId: boundTabId,
+        windowId: boundWindowId,
+        pageVisible: params.pageVisible,
+        windowHasFocus: params.windowHasFocus,
+        tabActive: tabActiveVerified,
+        winFocused: winFocusedVerified,
+        ok: true,
+      });
 
       const updated: ForegroundLockAttempt = {
         ...target,
+        lifecycleState: 'foreground_active',
         ...(typeof boundTabId === 'number' ? { tabId: boundTabId } : {}),
         ...(typeof boundWindowId === 'number' ? { windowId: boundWindowId } : {}),
         foregroundStartedAt: target.foregroundStartedAt ?? now,
@@ -1029,11 +1416,46 @@ export class ProtectionLockController {
         history: state.history,
       });
 
+      this.diagnostics.record('lock_page_registered', {
+        traceId: updated.attemptId,
+        attemptId: updated.attemptId,
+        action: updated.actionType,
+        tabId: updated.tabId,
+        windowId: updated.windowId,
+        pageVisible: params.pageVisible,
+        windowHasFocus: params.windowHasFocus,
+        ok: true,
+      });
+      this.diagnostics.record('lock_foreground_started', {
+        traceId: updated.attemptId,
+        attemptId: updated.attemptId,
+        action: updated.actionType,
+        tabId: updated.tabId,
+        windowId: updated.windowId,
+        ok: true,
+      });
       this.diagnostics.record('lock_view_registered', {
         traceId: updated.attemptId,
+        attemptId: updated.attemptId,
         action: updated.actionType,
         ok: true,
       });
+
+      // Only after the new lock page reaches foreground_active, safely close any superseded/retried old lock tab.
+      const obsolete = this.pendingObsoleteTabCloses.get(updated.attemptId);
+      if (obsolete) {
+        this.pendingObsoleteTabCloses.delete(updated.attemptId);
+        if (
+          typeof obsolete.tabId === 'number' &&
+          obsolete.tabId !== updated.tabId &&
+          this.tabWindowAdapter.isSupported()
+        ) {
+          const oldTab = await this.tabWindowAdapter.getTab(obsolete.tabId);
+          if (oldTab && isLockPageUrlForAttempt(oldTab.url, obsolete.attemptId)) {
+            await this.tabWindowAdapter.closeTab(obsolete.tabId);
+          }
+        }
+      }
 
       return this.buildForegroundActionResult({
         ok: true,
@@ -1096,15 +1518,41 @@ export class ProtectionLockController {
         });
       }
 
+      // Check clock integrity even before registration finishes.
+      if (
+        target.foregroundStartedAt === null &&
+        target.runtimeBootId === this.runtimeBootId &&
+        typeof target.createdPerfMs === 'number'
+      ) {
+        const wallFromCreated = now - target.createdAt;
+        const monoFromCreated = monoNow - target.createdPerfMs;
+        if (
+          wallFromCreated < FOREGROUND_LOCK_LIMITS.MIN_CLOCK_BACKWARD_TOLERANCE_MS ||
+          Math.abs(wallFromCreated - monoFromCreated) > FOREGROUND_LOCK_LIMITS.MAX_HEARTBEAT_GAP_MS
+        ) {
+          const res = await this.invalidateAttemptInternal(state, 'clock_anomaly', now);
+          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+        }
+      }
+
       const boundTabId = target.tabId ?? params.senderTabId;
       const boundWindowId = target.windowId ?? params.senderWindowId;
+      const withinLaunchGrace = this.isWithinLaunchSettlement(target, now);
       let authoritativeWindowFocused = false;
 
       if (typeof boundTabId === 'number' && this.tabWindowAdapter.isSupported()) {
-        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId);
+        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId, {
+          allowProvisionalBlankUrl: withinLaunchGrace,
+        });
         if (!check.ok) {
+          if (withinLaunchGrace && check.reason === 'window_unfocused') {
+            return this.buildForegroundActionResult({ ok: true, attempt: target });
+          }
           const res = await this.invalidateAttemptInternal(state, check.reason, now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+        }
+        if (!check.urlSettled) {
+          return this.buildForegroundActionResult({ ok: true, attempt: target });
         }
         authoritativeWindowFocused = check.windowFocusedVerified && check.tab.active;
       }
@@ -1118,46 +1566,34 @@ export class ProtectionLockController {
         if (authoritativeWindowFocused) {
           this.diagnostics.record('lock_blur_ignored_same_window', {
             traceId: target.attemptId,
+            attemptId: target.attemptId,
             action: target.actionType,
             reason: 'same_window_focused',
             ok: true,
           });
         } else {
+          if (withinLaunchGrace) {
+            return this.buildForegroundActionResult({ ok: true, attempt: target });
+          }
           const res = await this.invalidateAttemptInternal(state, 'window_blurred', now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
         }
       }
 
-      this.clearWindowFocusGrace(target.attemptId);
-
-      // First verified foreground heartbeat initializes timestamps without crediting prior idle time.
-      if (target.foregroundStartedAt === null || target.lastHeartbeatAt === null) {
-        const started: ForegroundLockAttempt = {
-          ...target,
-          ...(typeof boundTabId === 'number' ? { tabId: boundTabId } : {}),
-          ...(typeof boundWindowId === 'number' ? { windowId: boundWindowId } : {}),
-          foregroundStartedAt: now,
-          lastHeartbeatAt: now,
-          lastHeartbeatPerfMs: monoNow,
-          runtimeBootId: this.runtimeBootId,
-          verifiedElapsedMs: 0,
-        };
-        await foregroundLockRepository.setState({
-          activeAttempt: started,
-          history: state.history,
-        });
-        this.diagnostics.record('lock_heartbeat_received', {
-          traceId: started.attemptId,
-          action: started.actionType,
-          durationMs: 0,
-          count: 0,
-          ok: true,
-        });
+      // Heartbeat MUST NOT promote an unregistered attempt or start dwell accounting before registerLockView.
+      const lifecycle = getAttemptLifecycleState(target);
+      if (
+        lifecycle !== 'foreground_active' ||
+        target.foregroundStartedAt === null ||
+        target.lastHeartbeatAt === null
+      ) {
         return this.buildForegroundActionResult({
           ok: true,
-          attempt: started,
+          attempt: target,
         });
       }
+
+      this.clearWindowFocusGrace(target.attemptId);
 
       const wallDelta = now - target.lastHeartbeatAt;
       if (wallDelta < FOREGROUND_LOCK_LIMITS.MIN_CLOCK_BACKWARD_TOLERANCE_MS) {
@@ -1211,6 +1647,7 @@ export class ProtectionLockController {
 
       this.diagnostics.record('lock_heartbeat_received', {
         traceId: target.attemptId,
+        attemptId: target.attemptId,
         action: target.actionType,
         durationMs: effectiveDelta,
         count: Math.round(nextElapsed / 1000),
@@ -1219,12 +1656,15 @@ export class ProtectionLockController {
 
       if (nextElapsed >= target.requiredDurationMs) {
         this.clearWindowFocusGrace();
+        this.clearLaunchSettlementTimer();
+        this.pendingObsoleteTabCloses.delete(target.attemptId);
         const completed: ForegroundLockAttempt = {
           ...target,
           ...(typeof boundTabId === 'number' ? { tabId: boundTabId } : {}),
           ...(typeof boundWindowId === 'number' ? { windowId: boundWindowId } : {}),
           verifiedElapsedMs: target.requiredDurationMs,
           status: 'completed',
+          lifecycleState: 'completed',
           lastHeartbeatAt: now,
           lastHeartbeatPerfMs: monoNow,
           runtimeBootId: this.runtimeBootId,
@@ -1241,6 +1681,7 @@ export class ProtectionLockController {
 
         this.diagnostics.record('lock_completed', {
           traceId: completed.attemptId,
+          attemptId: completed.attemptId,
           action: completed.actionType,
           count: Math.round(completed.requiredDurationMs / 1000),
           ok: true,
@@ -1353,6 +1794,12 @@ export class ProtectionLockController {
       }
       if (!isLockPageUrlForAttempt(nextUrl, active.attemptId)) {
         const now = this.nowProvider();
+        if (
+          this.isWithinLaunchSettlement(active, now) &&
+          isProvisionalLaunchUrl(nextUrl)
+        ) {
+          return;
+        }
         await this.invalidateAttemptInternal(state, 'tab_navigated', now);
       }
     });
@@ -1374,10 +1821,13 @@ export class ProtectionLockController {
       }
 
       if (typeof active.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
-        const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId);
+        const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId, {
+          allowProvisionalBlankUrl: this.isWithinLaunchSettlement(active, now),
+        });
         if (check.ok) {
           this.diagnostics.record('lock_focus_restored', {
             traceId: active.attemptId,
+            attemptId: active.attemptId,
             action: active.actionType,
             reason: 'grace_verified_focused',
             ok: true,
@@ -1394,6 +1844,7 @@ export class ProtectionLockController {
 
   async handleWindowFocusChanged(windowId: number): Promise<void> {
     await this.withExecutionLock(async () => {
+      const now = this.nowProvider();
       const state = await foregroundLockRepository.getState();
       const active = state.activeAttempt;
       if (!active || active.status !== 'active') {
@@ -1406,12 +1857,24 @@ export class ProtectionLockController {
         return;
       }
 
+      if (this.isWithinLaunchSettlement(active, now)) {
+        this.diagnostics.record('lock_focus_verification_started', {
+          traceId: active.attemptId,
+          attemptId: active.attemptId,
+          action: active.actionType,
+          windowId,
+          reason: 'launch_settlement_grace',
+        });
+        return;
+      }
+
       if (windowId === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE) {
         this.clearWindowFocusGrace();
         const attemptId = active.attemptId;
         this.windowFocusGraceAttemptId = attemptId;
         this.diagnostics.record('lock_focus_verification_started', {
           traceId: attemptId,
+          attemptId,
           action: active.actionType,
           reason: 'window_id_none',
         });
@@ -1422,7 +1885,6 @@ export class ProtectionLockController {
       }
 
       if (typeof active.windowId === 'number' && windowId !== active.windowId) {
-        const now = this.nowProvider();
         await this.invalidateAttemptInternal(state, 'window_unfocused', now);
       }
     });
@@ -1440,9 +1902,23 @@ export class ProtectionLockController {
       const source =
         state.activeAttempt?.attemptId === params.attemptId
           ? state.activeAttempt
-          : state.history.find((h) => h.attemptId === params.attemptId) ?? state.activeAttempt;
+          : state.history.find((h) => h.attemptId === params.attemptId) ?? null;
+
+      this.diagnostics.record('lock_retry_requested', {
+        traceId: params.attemptId,
+        attemptId: params.attemptId,
+        ...(source ? { action: source.actionType } : {}),
+        tabId: params.senderTabId,
+        windowId: params.senderWindowId,
+      });
 
       if (!source) {
+        this.diagnostics.record('lock_retry_failed', {
+          traceId: params.attemptId,
+          attemptId: params.attemptId,
+          errorCode: 'attempt_not_found',
+          ok: false,
+        });
         return this.buildForegroundActionResult({
           ok: false,
           attempt: null,
@@ -1451,6 +1927,13 @@ export class ProtectionLockController {
       }
 
       if (source.status === 'completed') {
+        this.diagnostics.record('lock_retry_failed', {
+          traceId: source.attemptId,
+          attemptId: source.attemptId,
+          action: source.actionType,
+          errorCode: 'already_completed',
+          ok: false,
+        });
         return this.buildForegroundActionResult({
           ok: false,
           attempt: source,
@@ -1465,6 +1948,17 @@ export class ProtectionLockController {
           ? settings.protectionLock.deactivationDelayMinutes
           : settings.protectionLock.keywordRemovalDelayMinutes;
 
+      let obsoleteTabToClose: { tabId: number; attemptId: string } | undefined;
+      if (typeof source.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
+        const sourceTab = await this.tabWindowAdapter.getTab(source.tabId);
+        if (sourceTab && isLockPageUrlForAttempt(sourceTab.url, source.attemptId)) {
+          obsoleteTabToClose = {
+            tabId: sourceTab.id,
+            attemptId: source.attemptId,
+          };
+        }
+      }
+
       const created = await this.startOrFocusForegroundAttempt({
         actionType: source.actionType,
         targetId: source.targetId,
@@ -1472,37 +1966,36 @@ export class ProtectionLockController {
         keywordPatch: source.keywordPatch,
         delayPolicyPatch: source.delayPolicyPatch,
         requiredDurationMinutes,
-        reuseTabId: params.senderTabId ?? source.tabId,
+        ...(obsoleteTabToClose ? { obsoleteTabToClose } : {}),
+        restoreOnLaunchFailure:
+          state.activeAttempt?.attemptId === source.attemptId ? source : undefined,
       });
 
-      const now = this.nowProvider();
-      const monoNow = this.monotonicNowProvider();
-      if (params.pageVisible && params.windowHasFocus) {
-        const started: ForegroundLockAttempt = {
-          ...created.attempt,
-          ...(typeof params.senderTabId === 'number'
-            ? { tabId: params.senderTabId }
-            : {}),
-          ...(typeof params.senderWindowId === 'number'
-            ? { windowId: params.senderWindowId }
-            : {}),
-          foregroundStartedAt: now,
-          lastHeartbeatAt: now,
-          lastHeartbeatPerfMs: monoNow,
-          runtimeBootId: this.runtimeBootId,
-          verifiedElapsedMs: 0,
-        };
-        const latestState = await foregroundLockRepository.getState();
-        await foregroundLockRepository.setState({
-          activeAttempt: started,
-          history: latestState.history,
+      if (!created.ok) {
+        this.diagnostics.record('lock_retry_failed', {
+          traceId: source.attemptId,
+          attemptId: source.attemptId,
+          action: source.actionType,
+          errorCode: 'launch_failed',
+          ok: false,
         });
         return this.buildForegroundActionResult({
-          ok: true,
-          attempt: started,
-          message: 'Started a fresh uninterrupted foreground countdown.',
+          ok: false,
+          attempt: created.attempt,
+          error:
+            created.error ??
+            'Unable to open a fresh Protection Lock tab. Existing protection remains active.',
         });
       }
+
+      this.diagnostics.record('lock_retry_created', {
+        traceId: created.attempt.attemptId,
+        attemptId: created.attempt.attemptId,
+        action: created.attempt.actionType,
+        tabId: created.attempt.tabId,
+        windowId: created.attempt.windowId,
+        ok: true,
+      });
 
       return this.buildForegroundActionResult({
         ok: true,
@@ -1540,9 +2033,15 @@ export class ProtectionLockController {
       }
 
       this.clearWindowFocusGrace();
+      if (this.launchSettlementAttemptId === target.attemptId) {
+        this.clearLaunchSettlementTimer();
+      }
+      this.pendingObsoleteTabCloses.delete(target.attemptId);
+
       const cancelled: ForegroundLockAttempt = {
         ...target,
         status: 'cancelled',
+        lifecycleState: 'cancelled',
         verifiedElapsedMs: 0,
         foregroundStartedAt: null,
         lastHeartbeatAt: null,
@@ -1689,6 +2188,18 @@ export class ProtectionLockController {
         requiredDurationMinutes: delayMinutes,
       });
 
+      if (!started.ok) {
+        return this.buildOperationResult({
+          ok: false,
+          appliedImmediately: false,
+          pendingCreated: false,
+          foregroundAttempt: started.attempt,
+          error:
+            started.error ??
+            'Unable to open the Protection Lock tab. Master protection remains active.',
+        });
+      }
+
       return this.buildOperationResult({
         ok: true,
         appliedImmediately: false,
@@ -1750,6 +2261,18 @@ export class ProtectionLockController {
         targetLabel: entry.phrase,
         requiredDurationMinutes: delayMinutes,
       });
+
+      if (!started.ok) {
+        return this.buildOperationResult({
+          ok: false,
+          appliedImmediately: false,
+          pendingCreated: false,
+          foregroundAttempt: started.attempt,
+          error:
+            started.error ??
+            `Unable to open the Protection Lock tab. "${entry.phrase}" remains active.`,
+        });
+      }
 
       return this.buildOperationResult({
         ok: true,
@@ -1852,6 +2375,18 @@ export class ProtectionLockController {
           requiredDurationMinutes: delayMinutes,
         });
 
+        if (!started.ok) {
+          return this.buildOperationResult({
+            ok: false,
+            appliedImmediately: false,
+            pendingCreated: false,
+            foregroundAttempt: started.attempt,
+            error:
+              started.error ??
+              `Unable to open the Protection Lock tab. "${existing.phrase}" remains active.`,
+          });
+        }
+
         return this.buildOperationResult({
           ok: true,
           appliedImmediately: false,
@@ -1875,6 +2410,18 @@ export class ProtectionLockController {
         },
         requiredDurationMinutes: delayMinutes,
       });
+
+      if (!started.ok) {
+        return this.buildOperationResult({
+          ok: false,
+          appliedImmediately: false,
+          pendingCreated: false,
+          foregroundAttempt: started.attempt,
+          error:
+            started.error ??
+            `Unable to open the Protection Lock tab. Original rule "${existing.phrase}" remains active.`,
+        });
+      }
 
       return this.buildOperationResult({
         ok: true,
@@ -1941,6 +2488,18 @@ export class ProtectionLockController {
         delayPolicyPatch: nextPolicy,
         requiredDurationMinutes: authoritativeDelayMinutes,
       });
+
+      if (!started.ok) {
+        return this.buildOperationResult({
+          ok: false,
+          appliedImmediately: false,
+          pendingCreated: false,
+          foregroundAttempt: started.attempt,
+          error:
+            started.error ??
+            'Unable to open the Protection Lock tab. Current delay policy remains active.',
+        });
+      }
 
       return this.buildOperationResult({
         ok: true,

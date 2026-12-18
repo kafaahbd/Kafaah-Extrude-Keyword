@@ -8,6 +8,7 @@ import type {
   ForegroundLockAttempt,
   ForegroundLockAttemptStatus,
   ForegroundLockInvalidationReason,
+  ForegroundLockLifecycleState,
   KeywordEntry,
   PendingDelayPolicyPatch,
   PendingKeywordPatch,
@@ -410,6 +411,16 @@ const VALID_FOREGROUND_STATUSES = new Set<ForegroundLockAttemptStatus>([
   'superseded',
 ]);
 
+const VALID_LIFECYCLE_STATES = new Set<ForegroundLockLifecycleState>([
+  'launching',
+  'registering',
+  'foreground_active',
+  'completed',
+  'invalidated',
+  'cancelled',
+  'superseded',
+]);
+
 const VALID_INVALIDATION_REASONS = new Set<ForegroundLockInvalidationReason>([
   'tab_switched',
   'window_unfocused',
@@ -504,6 +515,23 @@ export function validateForegroundLockAttempt(
       ? 0
       : Math.min(rec.requiredDurationMs, Math.max(0, rec.verifiedElapsedMs));
 
+  const foregroundStartedAt =
+    typeof rec.foregroundStartedAt === 'number' && Number.isFinite(rec.foregroundStartedAt)
+      ? rec.foregroundStartedAt
+      : null;
+
+  const derivedLifecycleState: ForegroundLockLifecycleState =
+    typeof rec.lifecycleState === 'string' &&
+    VALID_LIFECYCLE_STATES.has(rec.lifecycleState as ForegroundLockLifecycleState)
+      ? (rec.lifecycleState as ForegroundLockLifecycleState)
+      : status === 'active'
+        ? foregroundStartedAt !== null
+          ? 'foreground_active'
+          : typeof rec.tabId === 'number' && Number.isInteger(rec.tabId) && rec.tabId >= 0
+            ? 'registering'
+            : 'launching'
+        : status;
+
   return {
     attemptId: rec.attemptId.trim().slice(0, 128),
     actionType,
@@ -516,6 +544,12 @@ export function validateForegroundLockAttempt(
     requiredDurationMs: rec.requiredDurationMs,
     verifiedElapsedMs: normalizedElapsed,
     status,
+    lifecycleState: derivedLifecycleState,
+    ...(typeof rec.launchDeadlineAt === 'number' && Number.isFinite(rec.launchDeadlineAt)
+      ? { launchDeadlineAt: rec.launchDeadlineAt }
+      : rec.launchDeadlineAt === null
+        ? { launchDeadlineAt: null }
+        : {}),
     ...(invalidationReason ? { invalidationReason } : {}),
     ...(typeof rec.tabId === 'number' && Number.isInteger(rec.tabId) && rec.tabId >= 0
       ? { tabId: rec.tabId }
@@ -533,11 +567,12 @@ export function validateForegroundLockAttempt(
       ? { runtimeBootId: rec.runtimeBootId.trim().slice(0, 128) }
       : {}),
     createdAt: rec.createdAt,
-    foregroundStartedAt:
-      typeof rec.foregroundStartedAt === 'number' &&
-      Number.isFinite(rec.foregroundStartedAt)
-        ? rec.foregroundStartedAt
-        : null,
+    ...(typeof rec.createdPerfMs === 'number' && Number.isFinite(rec.createdPerfMs)
+      ? { createdPerfMs: rec.createdPerfMs }
+      : rec.createdPerfMs === null
+        ? { createdPerfMs: null }
+        : {}),
+    foregroundStartedAt,
     lastHeartbeatAt:
       typeof rec.lastHeartbeatAt === 'number' && Number.isFinite(rec.lastHeartbeatAt)
         ? rec.lastHeartbeatAt

@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { browser } from 'wxt/browser';
+import { sendRuntimeMessageWithTimeout } from '../../browser/browser-adapter';
 import { ReminderPreview } from '../../components/intervention/ReminderPreview';
 import { SoundAlertSettings } from '../../components/intervention/SoundAlertSettings';
 import { VisualReminderSettings } from '../../components/intervention/VisualReminderSettings';
@@ -37,7 +38,6 @@ import {
   validatePendingProtectionActionList,
   validateStoredForegroundLockState,
 } from '../../protection-lock/protection-lock-validator';
-import { protectionLockController } from '../../protection-lock/protection-lock-controller';
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../shared/constants';
 import type {
   ContentDiagnosticsResponseData,
@@ -140,6 +140,7 @@ export default function App() {
     text: string;
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [lockBusy, setLockBusy] = useState(false);
   const reconcilingRef = useRef(false);
 
   const applyLockOperationData = useCallback(
@@ -177,115 +178,77 @@ export default function App() {
         }
       >
     ): Promise<MessageResponse<ProtectionLockOperationResponseData>> => {
-      try {
-        const res = (await browser.runtime.sendMessage(
+      const res =
+        await sendRuntimeMessageWithTimeout<ProtectionLockOperationResponseData>(
           message
-        )) as MessageResponse<ProtectionLockOperationResponseData> | undefined;
-        if (res && typeof res.ok === 'boolean') {
-          if (res.ok) {
-            applyLockOperationData(res.data);
-          }
-          return res;
-        }
-      } catch {
-        // Fallback to direct controller invocation when background worker is unavailable.
+        );
+      if (res.ok) {
+        applyLockOperationData(res.data);
       }
-
-      const fallback = await (async () => {
-        switch (message.type) {
-          case 'REQUEST_PROTECTION_TOGGLE':
-            return protectionLockController.requestProtectionToggle(
-              message.payload.enabled
-            );
-          case 'REQUEST_REMOVE_CUSTOM_KEYWORD':
-            return protectionLockController.requestRemoveCustomKeyword(
-              message.payload.keywordId
-            );
-          case 'REQUEST_UPDATE_CUSTOM_KEYWORD':
-            return protectionLockController.requestUpdateCustomKeyword(
-              message.payload.keywordId,
-              message.payload.patch
-            );
-          case 'REQUEST_UPDATE_DELAY_POLICY':
-            return protectionLockController.requestUpdateDelayPolicy(
-              message.payload
-            );
-          case 'CANCEL_PENDING_ACTION':
-            return protectionLockController.cancelPendingAction(
-              message.payload.actionId
-            );
-          case 'RECONCILE_PENDING_ACTIONS':
-            return protectionLockController.reconcileDueActions();
-          case 'GET_PROTECTION_LOCK_STATE':
-            return protectionLockController.getSnapshot();
-        }
-      })();
-
-      if (!fallback.ok) {
-        return {
-          ok: false,
-          error: fallback.error ?? 'Operation could not be completed.',
-        };
-      }
-
-      const data: ProtectionLockOperationResponseData = {
-        appliedImmediately: fallback.appliedImmediately,
-        pendingCreated: fallback.pendingCreated,
-        message: fallback.message,
-        action: fallback.action,
-        foregroundAttempt: fallback.foregroundAttempt,
-        settings: fallback.settings,
-        keywords: fallback.keywords,
-        pendingActions: fallback.pendingActions,
-        completedNotifications: fallback.completedNotifications,
-      };
-      applyLockOperationData(data);
-      return { ok: true, data };
+      return res;
     },
     [applyLockOperationData]
   );
 
-  const handleFocusLockTab = useCallback(async (attemptId?: string) => {
-    try {
-      const res = (await browser.runtime.sendMessage({
-        type: 'FOCUS_FOREGROUND_LOCK_TAB',
-        payload: attemptId ? { attemptId } : undefined,
-      })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
-      if (res?.ok && res.data.state.attempt) {
-        setForegroundAttempt(res.data.state.attempt);
+  const handleFocusLockTab = useCallback(
+    async (attemptId?: string) => {
+      if (lockBusy) {
+        return;
       }
-    } catch {
-      await protectionLockController.focusForegroundLockTab(attemptId);
-    }
-  }, []);
+      setLockBusy(true);
+      try {
+        const res =
+          await sendRuntimeMessageWithTimeout<ForegroundLockStatusResponseData>({
+            type: 'FOCUS_FOREGROUND_LOCK_TAB',
+            payload: attemptId ? { attemptId } : undefined,
+          });
+        if (!res.ok) {
+          setLockBanner({
+            type: 'error',
+            text: res.error,
+          });
+          return;
+        }
+        if (res.data.state.attempt) {
+          setForegroundAttempt(res.data.state.attempt);
+        }
+      } finally {
+        setLockBusy(false);
+      }
+    },
+    [lockBusy]
+  );
 
-  const handleRetryForegroundAttempt = useCallback(async (attemptId: string) => {
-    setLockBanner(null);
-    try {
-      const res = (await browser.runtime.sendMessage({
-        type: 'RETRY_FOREGROUND_LOCK_ATTEMPT',
-        payload: { attemptId },
-      })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
-      if (res?.ok) {
+  const handleRetryForegroundAttempt = useCallback(
+    async (attemptId: string) => {
+      if (lockBusy) {
+        return;
+      }
+      setLockBusy(true);
+      setLockBanner(null);
+      try {
+        const res =
+          await sendRuntimeMessageWithTimeout<ForegroundLockStatusResponseData>({
+            type: 'RETRY_FOREGROUND_LOCK_ATTEMPT',
+            payload: { attemptId },
+          });
+        if (!res.ok) {
+          setLockBanner({
+            type: 'error',
+            text: res.error,
+          });
+          return;
+        }
         setForegroundAttempt(res.data.state.attempt);
         if (res.data.message) {
           setLockBanner({ type: 'info', text: res.data.message });
         }
-        return;
+      } finally {
+        setLockBusy(false);
       }
-    } catch {
-      // Fallback below.
-    }
-    const fallback = await protectionLockController.retryForegroundAttempt({
-      attemptId,
-    });
-    if (fallback.ok) {
-      setForegroundAttempt(fallback.state.attempt);
-      if (fallback.message) {
-        setLockBanner({ type: 'info', text: fallback.message });
-      }
-    }
-  }, []);
+    },
+    [lockBusy]
+  );
 
   const reconcilePendingActions = useCallback(async () => {
     if (reconcilingRef.current) {
@@ -503,17 +466,25 @@ export default function App() {
   };
 
   const handleToggleMasterProtection = async (enabled: boolean) => {
-    setLockBanner(null);
-    const res = await dispatchLockMessage({
-      type: 'REQUEST_PROTECTION_TOGGLE',
-      payload: { enabled },
-    });
-    if (!res.ok) {
-      setLockBanner({ type: 'error', text: res.error });
+    if (lockBusy) {
       return;
     }
-    if (res.data.message) {
-      setLockBanner({ type: 'info', text: res.data.message });
+    setLockBusy(true);
+    setLockBanner(null);
+    try {
+      const res = await dispatchLockMessage({
+        type: 'REQUEST_PROTECTION_TOGGLE',
+        payload: { enabled },
+      });
+      if (!res.ok) {
+        setLockBanner({ type: 'error', text: res.error });
+        return;
+      }
+      if (res.data.message) {
+        setLockBanner({ type: 'info', text: res.data.message });
+      }
+    } finally {
+      setLockBusy(false);
     }
   };
 
@@ -589,22 +560,30 @@ export default function App() {
   };
 
   const handleCancelPendingAction = async (actionId: string) => {
-    setLockBanner(null);
-    setKeywordBanner(null);
-    const res = await dispatchLockMessage({
-      type: 'CANCEL_PENDING_ACTION',
-      payload: { actionId },
-    });
-    if (!res.ok) {
-      const msg = { type: 'error' as const, text: res.error };
-      setLockBanner(msg);
-      setKeywordBanner(msg);
+    if (lockBusy) {
       return;
     }
-    if (res.data.message) {
-      const msg = { type: 'info' as const, text: res.data.message };
-      setLockBanner(msg);
-      setKeywordBanner(msg);
+    setLockBusy(true);
+    setLockBanner(null);
+    setKeywordBanner(null);
+    try {
+      const res = await dispatchLockMessage({
+        type: 'CANCEL_PENDING_ACTION',
+        payload: { actionId },
+      });
+      if (!res.ok) {
+        const msg = { type: 'error' as const, text: res.error };
+        setLockBanner(msg);
+        setKeywordBanner(msg);
+        return;
+      }
+      if (res.data.message) {
+        const msg = { type: 'info' as const, text: res.data.message };
+        setLockBanner(msg);
+        setKeywordBanner(msg);
+      }
+    } finally {
+      setLockBusy(false);
     }
   };
 
@@ -659,17 +638,13 @@ export default function App() {
     try {
       let lockDiagnostics: LockDiagnosticsResponseData | null = null;
       let lockError: string | null = null;
-      try {
-        const lockRes = (await browser.runtime.sendMessage({
-          type: 'GET_LOCK_DIAGNOSTICS',
-        })) as MessageResponse<LockDiagnosticsResponseData> | undefined;
-        if (lockRes?.ok) {
-          lockDiagnostics = lockRes.data;
-        } else if (lockRes && !lockRes.ok) {
-          lockError = lockRes.error;
-        }
-      } catch {
-        lockDiagnostics = protectionLockController.getLockDiagnosticsSnapshot();
+      const lockRes = await sendRuntimeMessageWithTimeout<LockDiagnosticsResponseData>({
+        type: 'GET_LOCK_DIAGNOSTICS',
+      });
+      if (lockRes.ok) {
+        lockDiagnostics = lockRes.data;
+      } else {
+        lockError = lockRes.error;
       }
 
       let contentDiagnostics: ContentDiagnosticsResponseData | null = null;
@@ -892,6 +867,7 @@ export default function App() {
                           <ToggleSwitch
                             id="setting-protection-enabled"
                             checked={settings.protectionEnabled}
+                            disabled={lockBusy}
                             onChange={(checked) =>
                               void handleToggleMasterProtection(checked)
                             }
@@ -924,6 +900,7 @@ export default function App() {
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
+                                disabled={lockBusy}
                                 onClick={() =>
                                   foregroundDisableAttempt.status === 'invalidated'
                                     ? void handleRetryForegroundAttempt(
@@ -933,22 +910,25 @@ export default function App() {
                                         foregroundDisableAttempt.attemptId
                                       )
                                 }
-                                className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
+                                className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
                               >
                                 <span>
                                   {foregroundDisableAttempt.status === 'invalidated'
-                                    ? 'Start fresh'
+                                    ? lockBusy
+                                      ? 'Starting fresh...'
+                                      : 'Start fresh'
                                     : 'Open lock tab'}
                                 </span>
                               </button>
                               <button
                                 type="button"
+                                disabled={lockBusy}
                                 onClick={() =>
                                   void handleCancelPendingAction(
                                     foregroundDisableAttempt.attemptId
                                   )
                                 }
-                                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                               >
                                 <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                                 <span>Cancel</span>
@@ -973,12 +953,13 @@ export default function App() {
                             </div>
                             <button
                               type="button"
+                              disabled={lockBusy}
                               onClick={() =>
                                 void handleCancelPendingAction(
                                   pendingDisableProtection.id
                                 )
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                             >
                               <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Cancel request</span>
@@ -1108,6 +1089,7 @@ export default function App() {
                     foregroundAttempt={foregroundAttempt}
                     nowMs={nowMs}
                     statusBanner={lockBanner}
+                    lockBusy={lockBusy}
                     onUpdateDelayPolicy={handleUpdateDelayPolicy}
                     onCancelPendingAction={handleCancelPendingAction}
                     onFocusLockTab={handleFocusLockTab}

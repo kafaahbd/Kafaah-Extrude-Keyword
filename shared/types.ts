@@ -85,6 +85,15 @@ export type ForegroundLockAttemptStatus =
   | 'cancelled'
   | 'superseded';
 
+export type ForegroundLockLifecycleState =
+  | 'launching'
+  | 'registering'
+  | 'foreground_active'
+  | 'completed'
+  | 'invalidated'
+  | 'cancelled'
+  | 'superseded';
+
 export type ForegroundLockInvalidationReason =
   | 'tab_switched'
   | 'window_unfocused'
@@ -108,6 +117,8 @@ export interface ForegroundLockAttempt {
   requiredDurationMs: number;
   verifiedElapsedMs: number;
   status: ForegroundLockAttemptStatus;
+  lifecycleState?: ForegroundLockLifecycleState;
+  launchDeadlineAt?: number | null;
   invalidationReason?: ForegroundLockInvalidationReason;
   tabId?: number;
   windowId?: number;
@@ -115,6 +126,7 @@ export interface ForegroundLockAttempt {
   browserSessionToken?: string;
   runtimeBootId?: string;
   createdAt: number;
+  createdPerfMs?: number | null;
   foregroundStartedAt: number | null;
   lastHeartbeatAt: number | null;
   lastHeartbeatPerfMs: number | null;
@@ -128,6 +140,7 @@ export interface ForegroundLockPublicState {
   protectionEnabled: boolean;
   remainingMs: number;
   isCountingDown: boolean;
+  lifecycleState?: ForegroundLockLifecycleState;
 }
 
 export interface BuiltInProtectionStatus {

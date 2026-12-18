@@ -28,6 +28,7 @@ export interface TabStateInfo {
   windowId: number;
   active: boolean;
   url?: string;
+  pendingUrl?: string;
 }
 
 export interface WindowStateInfo {

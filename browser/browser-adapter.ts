@@ -1,5 +1,9 @@
 import { browser } from 'wxt/browser';
-import type { OptionsSectionId } from '../shared/messages';
+import type {
+  ExtensionMessage,
+  MessageResponse,
+  OptionsSectionId,
+} from '../shared/messages';
 import type {
   ActiveTabInfo,
   BrowserFamily,
@@ -354,6 +358,102 @@ export async function openOptionsPageSafe(
   }
 
   return false;
+}
+
+function getRuntimeApi(): {
+  id?: string;
+  sendMessage?: (message: unknown) => unknown;
+} | null {
+  try {
+    if (typeof browser !== 'undefined' && browser?.runtime) {
+      return browser.runtime as {
+        id?: string;
+        sendMessage?: (message: unknown) => unknown;
+      };
+    }
+    const g = globalThis as unknown as {
+      browser?: {
+        runtime?: { id?: string; sendMessage?: (message: unknown) => unknown };
+      };
+      chrome?: {
+        runtime?: { id?: string; sendMessage?: (message: unknown) => unknown };
+      };
+    };
+    return g.browser?.runtime ?? g.chrome?.runtime ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sends a runtime message with an explicit timeout and response-shape validation.
+ * Never throws or silently returns undefined; always resolves to a structured MessageResponse.
+ */
+export async function sendRuntimeMessageWithTimeout<T = undefined>(
+  message: ExtensionMessage,
+  timeoutMs = 8000
+): Promise<MessageResponse<T>> {
+  const runtime = getRuntimeApi();
+  if (!isExtensionContextValid() || typeof runtime?.sendMessage !== 'function') {
+    return {
+      ok: false,
+      error: 'Background protection service is unavailable. Please reload the extension or reopen this page.',
+    };
+  }
+  const sendMessage = runtime.sendMessage.bind(runtime);
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const responsePromise = Promise.resolve(sendMessage(message));
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = globalThis.setTimeout(() => {
+        reject(new Error('Background protection service request timed out. Please try again.'));
+      }, Math.max(250, timeoutMs));
+    });
+
+    const raw = await Promise.race([responsePromise, timeoutPromise]);
+    if (!raw || typeof raw !== 'object') {
+      return {
+        ok: false,
+        error: 'Background protection service did not return a valid response.',
+      };
+    }
+
+    const candidate = raw as { ok?: unknown; data?: unknown; error?: unknown };
+    if (typeof candidate.ok !== 'boolean') {
+      return {
+        ok: false,
+        error: 'Background protection service returned a malformed response.',
+      };
+    }
+
+    if (candidate.ok === false) {
+      return {
+        ok: false,
+        error:
+          typeof candidate.error === 'string' && candidate.error.trim()
+            ? candidate.error
+            : 'Background protection request failed.',
+      };
+    }
+
+    return {
+      ok: true,
+      data: candidate.data as T,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : 'Unable to communicate with background protection service.',
+    };
+  } finally {
+    if (timerId !== null) {
+      globalThis.clearTimeout(timerId);
+    }
+  }
 }
 
 /**

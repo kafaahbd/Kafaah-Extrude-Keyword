@@ -21,18 +21,42 @@ export type DiagnosticStage =
   | 'lock_focus_verification_started'
   | 'lock_focus_restored'
   | 'lock_invalidated'
-  | 'lock_completed';
+  | 'lock_completed'
+  | 'lock_launch_started'
+  | 'lock_attempt_persisted'
+  | 'lock_tab_creation_started'
+  | 'lock_tab_creation_completed'
+  | 'lock_window_focus_requested'
+  | 'lock_window_focus_settled'
+  | 'lock_page_registered'
+  | 'lock_registration_rejected'
+  | 'lock_foreground_started'
+  | 'lock_heartbeat_started'
+  | 'lock_retry_requested'
+  | 'lock_retry_created'
+  | 'lock_retry_failed'
+  | 'lock_old_document_unloaded'
+  | 'lock_attempt_invalidated'
+  | 'lock_launch_failed';
 
 export interface DiagnosticRecordInput {
   traceId?: string;
+  attemptId?: string;
   source?: DetectionSource;
   matchRule?: MatchRule;
   action?: string;
   reason?: string;
+  errorCode?: string;
   count?: number;
   durationMs?: number;
   ok?: boolean;
   messageType?: string;
+  tabId?: number;
+  windowId?: number;
+  pageVisible?: boolean;
+  windowHasFocus?: boolean;
+  tabActive?: boolean;
+  winFocused?: boolean;
 }
 
 export interface DiagnosticEvent {
@@ -40,14 +64,22 @@ export interface DiagnosticEvent {
   timestamp: number;
   traceId: string;
   stage: DiagnosticStage;
+  attemptId?: string;
   source?: DetectionSource;
   matchRule?: MatchRule;
   action?: string;
   reason?: string;
+  errorCode?: string;
   count?: number;
   durationMs?: number;
   ok?: boolean;
   messageType?: string;
+  tabId?: number;
+  windowId?: number;
+  pageVisible?: boolean;
+  windowHasFocus?: boolean;
+  tabActive?: boolean;
+  winFocused?: boolean;
 }
 
 export interface DiagnosticSnapshot {
@@ -134,6 +166,9 @@ export class DiagnosticRecorder {
       stage,
     };
 
+    if (input?.attemptId !== undefined) {
+      event.attemptId = sanitizeToken(input.attemptId);
+    }
     if (input?.source !== undefined) {
       event.source = input.source;
     }
@@ -146,6 +181,9 @@ export class DiagnosticRecorder {
     if (input?.reason !== undefined) {
       event.reason = sanitizeToken(input.reason);
     }
+    if (input?.errorCode !== undefined) {
+      event.errorCode = sanitizeToken(input.errorCode);
+    }
     if (typeof input?.count === 'number' && Number.isFinite(input.count)) {
       event.count = Math.max(0, Math.round(input.count));
     }
@@ -157,6 +195,24 @@ export class DiagnosticRecorder {
     }
     if (input?.messageType !== undefined) {
       event.messageType = sanitizeToken(input.messageType);
+    }
+    if (typeof input?.tabId === 'number' && Number.isInteger(input.tabId)) {
+      event.tabId = input.tabId;
+    }
+    if (typeof input?.windowId === 'number' && Number.isInteger(input.windowId)) {
+      event.windowId = input.windowId;
+    }
+    if (typeof input?.pageVisible === 'boolean') {
+      event.pageVisible = input.pageVisible;
+    }
+    if (typeof input?.windowHasFocus === 'boolean') {
+      event.windowHasFocus = input.windowHasFocus;
+    }
+    if (typeof input?.tabActive === 'boolean') {
+      event.tabActive = input.tabActive;
+    }
+    if (typeof input?.winFocused === 'boolean') {
+      event.winFocused = input.winFocused;
     }
 
     if (this.events.length >= this.capacity) {

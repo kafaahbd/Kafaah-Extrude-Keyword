@@ -64,6 +64,11 @@ export default function App() {
 
   const attemptRef = useRef<ForegroundLockAttempt | null>(null);
   attemptRef.current = attempt;
+  const attemptIdRef = useRef<string | null>(attemptId);
+  attemptIdRef.current = attemptId;
+  const registeredAttemptIdRef = useRef<string | null>(null);
+  const registrationInFlightRef = useRef<string | null>(null);
+  const inFlightHeartbeatRef = useRef<boolean>(false);
 
   const applyResponseData = useCallback((data: ForegroundLockStatusResponseData) => {
     const nextAttempt = data.state.attempt;
@@ -71,20 +76,39 @@ export default function App() {
     setProtectionEnabled(data.state.protectionEnabled);
     setLastSyncAt(Date.now());
     setVisualNowMs(Date.now());
-    if (nextAttempt && nextAttempt.attemptId !== attemptId) {
+    if (nextAttempt && nextAttempt.status === 'active') {
+      setHasFocusState(document.visibilityState === 'visible');
+    } else if (nextAttempt && nextAttempt.status !== 'active') {
+      setHasFocusState(false);
+    }
+    if (nextAttempt && nextAttempt.attemptId !== attemptIdRef.current) {
+      attemptIdRef.current = nextAttempt.attemptId;
       setAttemptId(nextAttempt.attemptId);
       updateUrlAttemptId(nextAttempt.attemptId);
     }
     if (data.message) {
       setFeedback(data.message);
     }
-  }, [attemptId]);
+  }, []);
 
   const registerView = useCallback(
-    async (targetAttemptId: string | null) => {
+    async (targetAttemptId: string | null, force = false) => {
       const visible = document.visibilityState === 'visible';
       const focused = document.hasFocus();
-      setHasFocusState(visible && focused);
+      setHasFocusState(visible);
+
+      if (targetAttemptId && !force) {
+        if (
+          registeredAttemptIdRef.current === targetAttemptId ||
+          registrationInFlightRef.current === targetAttemptId
+        ) {
+          return;
+        }
+      }
+
+      if (targetAttemptId) {
+        registrationInFlightRef.current = targetAttemptId;
+      }
 
       try {
         if (!targetAttemptId) {
@@ -107,11 +131,15 @@ export default function App() {
         })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
 
         if (res?.ok) {
+          registeredAttemptIdRef.current = targetAttemptId;
           applyResponseData(res.data);
         }
       } catch {
         setFeedback('Unable to communicate with background protection service.');
       } finally {
+        if (targetAttemptId && registrationInFlightRef.current === targetAttemptId) {
+          registrationInFlightRef.current = null;
+        }
         setLoading(false);
       }
     },
@@ -157,9 +185,40 @@ export default function App() {
     [applyResponseData]
   );
 
-  useEffect(() => {
-    void registerView(attemptId);
+  const sendForegroundHeartbeat = useCallback(async () => {
+    const current = attemptRef.current;
+    if (!current || current.status !== 'active' || inFlightHeartbeatRef.current) {
+      return;
+    }
 
+    const visible = document.visibilityState === 'visible';
+    const focused = document.hasFocus();
+    if (!visible) {
+      await notifyInterrupted('page_hidden');
+      return;
+    }
+
+    inFlightHeartbeatRef.current = true;
+    try {
+      const res = (await browser.runtime.sendMessage({
+        type: 'FOREGROUND_LOCK_HEARTBEAT',
+        payload: {
+          attemptId: current.attemptId,
+          pageVisible: true,
+          windowHasFocus: focused,
+        },
+      })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
+      if (res?.ok) {
+        applyResponseData(res.data);
+      }
+    } catch {
+      // Worker temporarily unavailable; stale heartbeat protection handles prolonged gaps.
+    } finally {
+      inFlightHeartbeatRef.current = false;
+    }
+  }, [applyResponseData, notifyInterrupted]);
+
+  useEffect(() => {
     const unsubscribe = storageService.subscribe((changes) => {
       if (
         Object.prototype.hasOwnProperty.call(
@@ -170,10 +229,11 @@ export default function App() {
         const parsed = validateStoredForegroundLockState(
           changes[STORAGE_KEYS.FOREGROUND_LOCK_ATTEMPT]
         );
-        const matched = attemptId
-          ? parsed.activeAttempt?.attemptId === attemptId
+        const currentAttemptId = attemptIdRef.current;
+        const matched = currentAttemptId
+          ? parsed.activeAttempt?.attemptId === currentAttemptId
             ? parsed.activeAttempt
-            : parsed.history.find((h) => h.attemptId === attemptId) ?? parsed.activeAttempt
+            : parsed.history.find((h) => h.attemptId === currentAttemptId) ?? parsed.activeAttempt
           : parsed.activeAttempt;
         if (matched) {
           setAttempt(matched);
@@ -184,6 +244,10 @@ export default function App() {
     });
 
     return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    void registerView(attemptId);
   }, [attemptId, registerView]);
 
   useEffect(() => {
@@ -191,12 +255,21 @@ export default function App() {
       if (document.visibilityState !== 'visible') {
         void notifyInterrupted('page_hidden');
       } else {
-        setHasFocusState(document.hasFocus());
+        setHasFocusState(true);
       }
     };
 
     const onBlur = () => {
-      void notifyInterrupted('window_blurred');
+      if (document.visibilityState !== 'visible') {
+        void notifyInterrupted('page_hidden');
+        return;
+      }
+      // In-window DOM blurs (address bar, Find bar, extension popup) keep the owning tab/window focused;
+      // defer window-focus authority to background tabs/windows verification instead of hard-resetting here.
+      const current = attemptRef.current;
+      if (current && current.status === 'active' && current.foregroundStartedAt !== null) {
+        void sendForegroundHeartbeat();
+      }
     };
 
     const onFocus = () => {
@@ -209,7 +282,7 @@ export default function App() {
         current.status === 'active' &&
         current.foregroundStartedAt === null
       ) {
-        void registerView(current.attemptId);
+        void registerView(current.attemptId, true);
       }
     };
 
@@ -230,40 +303,17 @@ export default function App() {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('beforeunload', onPageHide);
     };
-  }, [notifyInterrupted]);
+  }, [notifyInterrupted, registerView, sendForegroundHeartbeat]);
+
+  const activeAttemptId = attempt?.status === 'active' ? attempt.attemptId : null;
 
   useEffect(() => {
-    if (!attempt || attempt.status !== 'active') {
+    if (!activeAttemptId) {
       return;
     }
 
-    const sendHeartbeat = async () => {
-      const visible = document.visibilityState === 'visible';
-      const focused = document.hasFocus();
-      if (!visible || !focused) {
-        await notifyInterrupted(!visible ? 'page_hidden' : 'window_blurred');
-        return;
-      }
-
-      try {
-        const res = (await browser.runtime.sendMessage({
-          type: 'FOREGROUND_LOCK_HEARTBEAT',
-          payload: {
-            attemptId: attempt.attemptId,
-            pageVisible: visible,
-            windowHasFocus: focused,
-          },
-        })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
-        if (res?.ok) {
-          applyResponseData(res.data);
-        }
-      } catch {
-        // Worker temporarily unavailable; stale heartbeat protection handles prolonged gaps.
-      }
-    };
-
     const heartbeatTimer = window.setInterval(() => {
-      void sendHeartbeat();
+      void sendForegroundHeartbeat();
     }, FOREGROUND_LOCK_LIMITS.HEARTBEAT_INTERVAL_MS);
 
     const visualTimer = window.setInterval(() => {
@@ -274,7 +324,7 @@ export default function App() {
       window.clearInterval(heartbeatTimer);
       window.clearInterval(visualTimer);
     };
-  }, [attempt, applyResponseData, notifyInterrupted]);
+  }, [activeAttemptId, sendForegroundHeartbeat]);
 
   const remainingMs = useMemo(() => {
     if (!attempt) {
@@ -317,6 +367,7 @@ export default function App() {
     }
     setBusy(true);
     setFeedback(null);
+    registeredAttemptIdRef.current = null;
     try {
       const res = (await browser.runtime.sendMessage({
         type: 'RETRY_FOREGROUND_LOCK_ATTEMPT',
@@ -327,6 +378,9 @@ export default function App() {
         },
       })) as MessageResponse<ForegroundLockStatusResponseData> | undefined;
       if (res?.ok) {
+        if (res.data.state.attempt) {
+          registeredAttemptIdRef.current = res.data.state.attempt.attemptId;
+        }
         applyResponseData(res.data);
       } else if (res && !res.ok) {
         setFeedback(res.error);

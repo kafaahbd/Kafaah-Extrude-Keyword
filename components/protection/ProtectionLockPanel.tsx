@@ -221,9 +221,11 @@ export const ProtectionLockPanel: React.FC<ProtectionLockPanelProps> = ({
         </div>
 
         <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
-          {protectionEnabled && lockSettings.enabled
-            ? 'Increasing delays applies immediately. Reducing a delay or disabling the lock while protection is active waits under the currently enforced delay.'
-            : 'Master protection is currently paused or lock is inactive; delay policy changes apply immediately.'}
+          {!lockSettings.enabled
+            ? 'Protection Lock is currently off (default). Turning off protection or deleting custom keywords applies immediately until you enable the lock with your chosen delay (1 minute minimum).'
+            : protectionEnabled
+              ? 'Increasing delays applies immediately. Reducing a delay or disabling the lock while protection is active waits under the currently enforced delay.'
+              : 'Master protection is currently paused; delay policy changes apply immediately.'}
         </div>
 
         {feedbackToDisplay && (

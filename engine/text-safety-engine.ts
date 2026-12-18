@@ -239,9 +239,10 @@ export class TextSafetyEngine {
     return {
       detectionId: `det_${timestamp}_${this.detectionCounter}`,
       matchedKeywordId: rule.compiled.entry.id,
-      // Never leak built-in phrase strings or matched content snippets across IPC boundaries.
-      matchedKeyword: isBuiltIn ? '[built-in rule]' : rule.compiled.entry.phrase,
-      matchedPhrase: isBuiltIn ? '[built-in]' : rule.compiled.normalizedPhrase,
+      // Populate the single triggering phrase for transparent overlay attribution while
+      // keeping full webpage context snippets empty for built-in protection detections.
+      matchedKeyword: rule.compiled.entry.phrase,
+      matchedPhrase: rule.compiled.normalizedPhrase,
       keywordCategory: rule.compiled.entry.category,
       matchedText: isBuiltIn
         ? ''

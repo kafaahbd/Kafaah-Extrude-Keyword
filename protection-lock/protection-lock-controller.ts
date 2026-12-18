@@ -1,6 +1,10 @@
 import { browser } from 'wxt/browser';
 import { isExtensionContextValid } from '../browser/browser-adapter';
 import { FOREGROUND_LOCK_LIMITS, STORAGE_KEYS } from '../shared/constants';
+import {
+  DiagnosticRecorder,
+  type DiagnosticSnapshot,
+} from '../shared/diagnostics';
 import type {
   ExtensionSettings,
   ForegroundLockAttempt,
@@ -188,7 +192,7 @@ const DEFAULT_TAB_WINDOW_ADAPTER: TabWindowMonitorAdapter = {
     const windowsApi = (
       browser as unknown as {
         windows?: {
-          get?: (id: number) => Promise<{ id?: number; focused?: boolean }>;
+          get?: (id: number) => Promise<{ id?: number; focused?: boolean; state?: string }>;
         };
       }
     )?.windows;
@@ -201,7 +205,7 @@ const DEFAULT_TAB_WINDOW_ADAPTER: TabWindowMonitorAdapter = {
       const win = await windowsApi.get(windowId);
       return {
         id: win.id ?? windowId,
-        focused: Boolean(win.focused),
+        focused: Boolean(win.focused) && win.state !== 'minimized',
       };
     } catch {
       return null;
@@ -265,6 +269,10 @@ export interface ProtectionLockControllerDependencies {
   sessionAdapter?: SessionStoreAdapter;
   nowProvider?: () => number;
   monotonicNowProvider?: () => number;
+  setTimeoutFn?: (fn: () => void, ms: number) => number;
+  clearTimeoutFn?: (id: number) => void;
+  windowFocusGraceMs?: number;
+  diagnostics?: DiagnosticRecorder;
 }
 
 export class ProtectionLockController {
@@ -273,10 +281,17 @@ export class ProtectionLockController {
   private sessionAdapter: SessionStoreAdapter;
   private nowProvider: () => number;
   private monotonicNowProvider: () => number;
+  private readonly setTimeoutFn: (fn: () => void, ms: number) => number;
+  private readonly clearTimeoutFn: (id: number) => void;
+  private readonly windowFocusGraceMs: number;
+  private readonly diagnostics: DiagnosticRecorder;
+  private readonly hasCustomDiagnostics: boolean;
   private readonly runtimeBootId: string;
   private currentSessionToken: string | null = null;
   private executionChain: Promise<void> = Promise.resolve();
   private lastNotifications: string[] = [];
+  private windowFocusGraceTimer: number | null = null;
+  private windowFocusGraceAttemptId: string | null = null;
 
   constructor(deps: ProtectionLockControllerDependencies = {}) {
     this.scheduler = deps.scheduler ?? protectionLockScheduler;
@@ -289,6 +304,17 @@ export class ProtectionLockController {
         typeof performance !== 'undefined' && typeof performance.now === 'function'
           ? performance.now()
           : this.nowProvider());
+    this.setTimeoutFn =
+      deps.setTimeoutFn ??
+      ((fn, ms) => globalThis.setTimeout(fn, ms) as unknown as number);
+    this.clearTimeoutFn =
+      deps.clearTimeoutFn ?? ((id) => globalThis.clearTimeout(id));
+    this.windowFocusGraceMs = Math.max(
+      0,
+      deps.windowFocusGraceMs ?? FOREGROUND_LOCK_LIMITS.WINDOW_FOCUS_GRACE_MS
+    );
+    this.hasCustomDiagnostics = Boolean(deps.diagnostics);
+    this.diagnostics = deps.diagnostics ?? new DiagnosticRecorder(100);
     this.runtimeBootId = `boot_${Math.random().toString(36).slice(2, 10)}`;
   }
 
@@ -308,6 +334,18 @@ export class ProtectionLockController {
     this.sessionAdapter = adapter;
   }
 
+  setDiagnosticsEnabled(enabled: boolean): void {
+    this.diagnostics.setEnabled(enabled);
+  }
+
+  getLockDiagnosticsSnapshot(): DiagnosticSnapshot {
+    return this.diagnostics.getSnapshot();
+  }
+
+  dispose(): void {
+    this.clearWindowFocusGrace();
+  }
+
   getScheduler(): ProtectionLockScheduler {
     return this.scheduler;
   }
@@ -316,6 +354,26 @@ export class ProtectionLockController {
     const copy = [...this.lastNotifications];
     this.lastNotifications = [];
     return copy;
+  }
+
+  private clearWindowFocusGrace(restoredAttemptId?: string): void {
+    const wasPendingForAttempt =
+      Boolean(restoredAttemptId) &&
+      this.windowFocusGraceAttemptId === restoredAttemptId &&
+      this.windowFocusGraceTimer !== null;
+
+    if (this.windowFocusGraceTimer !== null) {
+      this.clearTimeoutFn(this.windowFocusGraceTimer);
+      this.windowFocusGraceTimer = null;
+    }
+    this.windowFocusGraceAttemptId = null;
+
+    if (wasPendingForAttempt && restoredAttemptId) {
+      this.diagnostics.record('lock_focus_restored', {
+        traceId: restoredAttemptId,
+        reason: 'owning_window_focused',
+      });
+    }
   }
 
   private withExecutionLock<T>(task: () => Promise<T>): Promise<T> {
@@ -445,6 +503,8 @@ export class ProtectionLockController {
       throw new Error('No active foreground lock attempt to invalidate.');
     }
 
+    this.clearWindowFocusGrace();
+
     const invalidated: ForegroundLockAttempt = {
       ...current,
       status: 'invalidated',
@@ -456,12 +516,53 @@ export class ProtectionLockController {
       invalidatedAt: now,
     };
 
+    this.diagnostics.record('lock_invalidated', {
+      traceId: current.attemptId,
+      action: current.actionType,
+      reason,
+      ok: false,
+    });
+
     const nextState: StoredForegroundLockState = {
       activeAttempt: invalidated,
       history: [invalidated, ...state.history.filter((h) => h.attemptId !== invalidated.attemptId)],
     };
     const saved = await foregroundLockRepository.setState(nextState);
     return { state: saved, invalidated };
+  }
+
+  private async checkTabAndWindowStatus(
+    tabId: number,
+    attemptId: string
+  ): Promise<
+    | {
+        ok: true;
+        tab: TabStateInfo;
+        win: WindowStateInfo | null;
+        windowFocusedVerified: boolean;
+      }
+    | { ok: false; reason: ForegroundLockInvalidationReason }
+  > {
+    const tab = await this.tabWindowAdapter.getTab(tabId);
+    if (!tab) {
+      return { ok: false, reason: 'tab_closed' };
+    }
+    if (tab.url && !isLockPageUrlForAttempt(tab.url, attemptId)) {
+      return { ok: false, reason: 'tab_navigated' };
+    }
+    if (!tab.active) {
+      return { ok: false, reason: 'tab_switched' };
+    }
+    const win = await this.tabWindowAdapter.getWindow(tab.windowId);
+    if (!win || win.id === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE || !win.focused) {
+      return { ok: false, reason: 'window_unfocused' };
+    }
+    return {
+      ok: true,
+      tab,
+      win,
+      windowFocusedVerified: true,
+    };
   }
 
   private async invalidateIfStaleOnCheck(
@@ -483,22 +584,9 @@ export class ProtectionLockController {
     }
 
     if (typeof active.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
-      const tab = await this.tabWindowAdapter.getTab(active.tabId);
-      if (!tab) {
-        const res = await this.invalidateAttemptInternal(state, 'tab_closed', now);
-        return res.state;
-      }
-      if (tab.url && !isLockPageUrlForAttempt(tab.url, active.attemptId)) {
-        const res = await this.invalidateAttemptInternal(state, 'tab_navigated', now);
-        return res.state;
-      }
-      if (!tab.active) {
-        const res = await this.invalidateAttemptInternal(state, 'tab_switched', now);
-        return res.state;
-      }
-      const win = await this.tabWindowAdapter.getWindow(tab.windowId);
-      if (!win || win.id === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE || !win.focused) {
-        const res = await this.invalidateAttemptInternal(state, 'window_unfocused', now);
+      const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId);
+      if (!check.ok) {
+        const res = await this.invalidateAttemptInternal(state, check.reason, now);
         return res.state;
       }
     }
@@ -515,10 +603,15 @@ export class ProtectionLockController {
    */
   async initialize(): Promise<ProtectionLockOperationResult> {
     return this.withExecutionLock(async () => {
-      await Promise.all([
+      const [settings] = await Promise.all([
+        settingsRepository.getSettings(),
         pendingActionRepository.ensureInitialized(),
         foregroundLockRepository.ensureInitialized(),
       ]);
+
+      if (!this.hasCustomDiagnostics) {
+        this.diagnostics.setEnabled(settings.diagnosticsEnabled);
+      }
 
       const now = this.nowProvider();
       const { token, isFreshBrowserSession } = await this.ensureSessionToken();
@@ -710,9 +803,17 @@ export class ProtectionLockController {
       lastHeartbeatPerfMs: null,
     };
 
+    this.clearWindowFocusGrace();
     await foregroundLockRepository.setState({
       activeAttempt: attempt,
       history: nextHistory.filter((h) => h.attemptId !== attempt.attemptId),
+    });
+
+    this.diagnostics.record('lock_attempt_started', {
+      traceId: attempt.attemptId,
+      action: attempt.actionType,
+      count: Math.round(attempt.requiredDurationMs / 1000),
+      ok: true,
     });
 
     return { duplicate: false, attempt };
@@ -875,43 +976,43 @@ export class ProtectionLockController {
 
       const boundTabId = target.tabId ?? params.senderTabId;
       const boundWindowId = target.windowId ?? params.senderWindowId;
+      let authoritativeWindowFocused = false;
 
       if (typeof boundTabId === 'number' && this.tabWindowAdapter.isSupported()) {
-        const tab = await this.tabWindowAdapter.getTab(boundTabId);
-        if (!tab) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_closed', now);
+        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId);
+        if (!check.ok) {
+          const res = await this.invalidateAttemptInternal(state, check.reason, now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
         }
-        if (tab.url && !isLockPageUrlForAttempt(tab.url, target.attemptId)) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_navigated', now);
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
-        if (!tab.active) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_switched', now);
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
-        const win = await this.tabWindowAdapter.getWindow(tab.windowId);
-        if (!win || win.id === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE || !win.focused) {
-          const res = await this.invalidateAttemptInternal(
-            state,
-            'window_unfocused',
-            now
-          );
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
+        authoritativeWindowFocused = check.windowFocusedVerified && check.tab.active;
       }
 
-      if (!params.pageVisible || !params.windowHasFocus) {
+      if (!params.pageVisible) {
         if (target.foregroundStartedAt !== null) {
-          const res = await this.invalidateAttemptInternal(
-            state,
-            !params.pageVisible ? 'page_hidden' : 'window_blurred',
-            now
-          );
+          const res = await this.invalidateAttemptInternal(state, 'page_hidden', now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
         }
         return this.buildForegroundActionResult({ ok: true, attempt: target });
       }
+
+      if (!params.windowHasFocus) {
+        if (authoritativeWindowFocused) {
+          this.diagnostics.record('lock_blur_ignored_same_window', {
+            traceId: target.attemptId,
+            action: target.actionType,
+            reason: 'register_same_window_focused',
+            ok: true,
+          });
+        } else {
+          if (target.foregroundStartedAt !== null) {
+            const res = await this.invalidateAttemptInternal(state, 'window_blurred', now);
+            return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+          }
+          return this.buildForegroundActionResult({ ok: true, attempt: target });
+        }
+      }
+
+      this.clearWindowFocusGrace(target.attemptId);
 
       const updated: ForegroundLockAttempt = {
         ...target,
@@ -926,6 +1027,12 @@ export class ProtectionLockController {
       state = await foregroundLockRepository.setState({
         activeAttempt: updated,
         history: state.history,
+      });
+
+      this.diagnostics.record('lock_view_registered', {
+        traceId: updated.attemptId,
+        action: updated.actionType,
+        ok: true,
       });
 
       return this.buildForegroundActionResult({
@@ -991,31 +1098,15 @@ export class ProtectionLockController {
 
       const boundTabId = target.tabId ?? params.senderTabId;
       const boundWindowId = target.windowId ?? params.senderWindowId;
+      let authoritativeWindowFocused = false;
 
       if (typeof boundTabId === 'number' && this.tabWindowAdapter.isSupported()) {
-        const tab = await this.tabWindowAdapter.getTab(boundTabId);
-        if (!tab) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_closed', now);
+        const check = await this.checkTabAndWindowStatus(boundTabId, target.attemptId);
+        if (!check.ok) {
+          const res = await this.invalidateAttemptInternal(state, check.reason, now);
           return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
         }
-        if (tab.url && !isLockPageUrlForAttempt(tab.url, target.attemptId)) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_navigated', now);
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
-        if (!tab.active) {
-          const res = await this.invalidateAttemptInternal(state, 'tab_switched', now);
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
-
-        const win = await this.tabWindowAdapter.getWindow(tab.windowId);
-        if (!win || win.id === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE || !win.focused) {
-          const res = await this.invalidateAttemptInternal(
-            state,
-            'window_unfocused',
-            now
-          );
-          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
-        }
+        authoritativeWindowFocused = check.windowFocusedVerified && check.tab.active;
       }
 
       if (!params.pageVisible) {
@@ -1024,9 +1115,20 @@ export class ProtectionLockController {
       }
 
       if (!params.windowHasFocus) {
-        const res = await this.invalidateAttemptInternal(state, 'window_blurred', now);
-        return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+        if (authoritativeWindowFocused) {
+          this.diagnostics.record('lock_blur_ignored_same_window', {
+            traceId: target.attemptId,
+            action: target.actionType,
+            reason: 'same_window_focused',
+            ok: true,
+          });
+        } else {
+          const res = await this.invalidateAttemptInternal(state, 'window_blurred', now);
+          return this.buildForegroundActionResult({ ok: true, attempt: res.invalidated });
+        }
       }
+
+      this.clearWindowFocusGrace(target.attemptId);
 
       // First verified foreground heartbeat initializes timestamps without crediting prior idle time.
       if (target.foregroundStartedAt === null || target.lastHeartbeatAt === null) {
@@ -1043,6 +1145,13 @@ export class ProtectionLockController {
         await foregroundLockRepository.setState({
           activeAttempt: started,
           history: state.history,
+        });
+        this.diagnostics.record('lock_heartbeat_received', {
+          traceId: started.attemptId,
+          action: started.actionType,
+          durationMs: 0,
+          count: 0,
+          ok: true,
         });
         return this.buildForegroundActionResult({
           ok: true,
@@ -1100,7 +1209,16 @@ export class ProtectionLockController {
         target.verifiedElapsedMs + effectiveDelta
       );
 
+      this.diagnostics.record('lock_heartbeat_received', {
+        traceId: target.attemptId,
+        action: target.actionType,
+        durationMs: effectiveDelta,
+        count: Math.round(nextElapsed / 1000),
+        ok: true,
+      });
+
       if (nextElapsed >= target.requiredDurationMs) {
+        this.clearWindowFocusGrace();
         const completed: ForegroundLockAttempt = {
           ...target,
           ...(typeof boundTabId === 'number' ? { tabId: boundTabId } : {}),
@@ -1119,6 +1237,13 @@ export class ProtectionLockController {
             completed,
             ...state.history.filter((h) => h.attemptId !== completed.attemptId),
           ],
+        });
+
+        this.diagnostics.record('lock_completed', {
+          traceId: completed.attemptId,
+          action: completed.actionType,
+          count: Math.round(completed.requiredDurationMs / 1000),
+          ok: true,
         });
 
         const note = await this.applyCompletedAttemptAction(completed);
@@ -1233,17 +1358,70 @@ export class ProtectionLockController {
     });
   }
 
+  private async verifyWindowFocusAfterGrace(attemptId: string): Promise<void> {
+    await this.withExecutionLock(async () => {
+      this.windowFocusGraceTimer = null;
+      if (this.windowFocusGraceAttemptId !== attemptId) {
+        return;
+      }
+      this.windowFocusGraceAttemptId = null;
+
+      const now = this.nowProvider();
+      const state = await foregroundLockRepository.getState();
+      const active = state.activeAttempt;
+      if (!active || active.status !== 'active' || active.attemptId !== attemptId) {
+        return;
+      }
+
+      if (typeof active.tabId === 'number' && this.tabWindowAdapter.isSupported()) {
+        const check = await this.checkTabAndWindowStatus(active.tabId, active.attemptId);
+        if (check.ok) {
+          this.diagnostics.record('lock_focus_restored', {
+            traceId: active.attemptId,
+            action: active.actionType,
+            reason: 'grace_verified_focused',
+            ok: true,
+          });
+          return;
+        }
+        await this.invalidateAttemptInternal(state, check.reason, now);
+        return;
+      }
+
+      await this.invalidateAttemptInternal(state, 'window_unfocused', now);
+    });
+  }
+
   async handleWindowFocusChanged(windowId: number): Promise<void> {
     await this.withExecutionLock(async () => {
       const state = await foregroundLockRepository.getState();
       const active = state.activeAttempt;
       if (!active || active.status !== 'active') {
+        this.clearWindowFocusGrace();
         return;
       }
-      if (
-        windowId === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE ||
-        (typeof active.windowId === 'number' && windowId !== active.windowId)
-      ) {
+
+      if (typeof active.windowId === 'number' && windowId === active.windowId) {
+        this.clearWindowFocusGrace(active.attemptId);
+        return;
+      }
+
+      if (windowId === FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE) {
+        this.clearWindowFocusGrace();
+        const attemptId = active.attemptId;
+        this.windowFocusGraceAttemptId = attemptId;
+        this.diagnostics.record('lock_focus_verification_started', {
+          traceId: attemptId,
+          action: active.actionType,
+          reason: 'window_id_none',
+        });
+        this.windowFocusGraceTimer = this.setTimeoutFn(() => {
+          void this.verifyWindowFocusAfterGrace(attemptId);
+        }, this.windowFocusGraceMs);
+        return;
+      }
+
+      if (typeof active.windowId === 'number' && windowId !== active.windowId) {
         const now = this.nowProvider();
         await this.invalidateAttemptInternal(state, 'window_unfocused', now);
       }
@@ -1361,6 +1539,7 @@ export class ProtectionLockController {
         });
       }
 
+      this.clearWindowFocusGrace();
       const cancelled: ForegroundLockAttempt = {
         ...target,
         status: 'cancelled',

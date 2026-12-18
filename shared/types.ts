@@ -192,6 +192,7 @@ export interface DetectionResult {
   matchRule: MatchRule;
   recommendedAction: RecommendedAction;
   ruleSource?: RuleSource;
+  documentGeneration?: number;
   timestamp: number;
 }
 

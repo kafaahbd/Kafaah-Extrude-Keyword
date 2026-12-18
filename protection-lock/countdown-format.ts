@@ -48,13 +48,13 @@ export function formatInvalidationReason(
 ): string {
   switch (reason) {
     case 'tab_switched':
-      return 'Another tab became active before the countdown completed.';
+      return 'You switched to another tab before the countdown finished.';
     case 'window_unfocused':
       return 'The browser window lost focus or was minimized.';
     case 'page_hidden':
       return 'The protection lock page became hidden.';
     case 'window_blurred':
-      return 'Focus moved away from the protection lock window.';
+      return 'Focus left the protection lock window.';
     case 'tab_closed':
       return 'The protection lock tab was closed.';
     case 'tab_navigated':
@@ -62,7 +62,7 @@ export function formatInvalidationReason(
     case 'heartbeat_stale':
       return 'Continuous foreground activity stopped or the system was suspended.';
     case 'browser_startup':
-      return 'The browser or extension restarted, invalidating the previous attempt.';
+      return 'The browser or extension session restarted, invalidating the previous attempt.';
     case 'session_invalidated':
       return 'The browser session changed while the attempt was active.';
     case 'page_unloaded':

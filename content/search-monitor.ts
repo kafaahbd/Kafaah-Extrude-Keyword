@@ -20,18 +20,13 @@ const EXCLUDED_INPUT_TYPES = new Set([
   'time',
   'color',
   'range',
+  'url',
 ]);
 
-const SEARCH_FIELD_NAMES = new Set([
-  'q',
-  'query',
+const EXPLICIT_SEARCH_FIELD_NAMES = new Set([
   'search',
   'search_query',
   'search-query',
-  'keywords',
-  'keyword',
-  's',
-  'term',
   'searchword',
   'field-keywords',
   'twotabsearchtextbox',
@@ -40,13 +35,28 @@ const SEARCH_FIELD_NAMES = new Set([
   'searchinput',
 ]);
 
-// Prevent false positives on login, contact, comment, checkout, and reporting forms.
+const AMBIGUOUS_SEARCH_FIELD_NAMES = new Set([
+  'q',
+  'query',
+  's',
+  'term',
+  'keyword',
+  'keywords',
+]);
+
+// Prevent false positives on login, contact, comment, checkout, reporting, and filter forms.
 const EXCLUDED_FORM_FIELD_RE =
-  /\b(comment|reply|message|body|bio|description|feedback|report|contact|login|signin|username|user_name|password|passcode|otp|address|street|city|postal|zip|card|cvv|cvc|coupon|promo|email)\b/i;
+  /\b(comment|comments|reply|message|body|bio|description|feedback|report|reporting|abuse|complaint|contact|login|signin|sign-in|signup|sign-up|register|auth|username|user_name|password|passcode|otp|address|street|city|postal|zip|card|cvv|cvc|coupon|promo|email|billing|payment|checkout|shipping|subject|reason|filter|filters)\b/i;
+
+const EXCLUDED_FORM_CONTEXT_RE =
+  /\b(login|signin|sign-in|signup|sign-up|register|auth|comment|comments|reply|contact|feedback|support|report|reporting|abuse|complaint|checkout|billing|payment|shipping|account|profile|settings|password|passcode|otp|subscribe|newsletter|filter|filters)\b/i;
+
+const SEARCH_FORM_ACTION_RE =
+  /(?:^|\/)(?:search|find|results|query|explore|lookup)(?:[/?#.]|$)|[?&](?:q|query|search|search_query|s)=/i;
 
 // Multilingual search semantics (never relying exclusively on English).
 const SEARCH_ATTR_HINT_RE =
-  /(?:\bsearch(?:box|bar|input|field|query)?\b|খুঁজুন|অনুসন্ধান|بحث|recherch|busc|pesquis|suche|cari|ara\b|поиск|検索|搜索|검색)/i;
+  /(?:\bsearch(?:box|bar|input|field|query|site)?\b|খুঁজুন|অনুসন্ধান|بحث|recherch|busc|pesquis|suche|cari|ara\b|поиск|検索|搜索|검색)/i;
 
 function isElementNode(value: unknown): value is Element {
   return Boolean(value && typeof value === 'object' && (value as Node).nodeType === 1);
@@ -83,20 +93,40 @@ function isEditableElement(el: Element): boolean {
   return Boolean((el as HTMLElement).isContentEditable);
 }
 
+function normalizeTokenText(raw: string): string {
+  return raw.replace(/[_-]+/g, ' ').trim();
+}
+
 export class SearchMonitor {
   private readonly engine: TextSafetyEngine;
   private readonly onMatch: SearchMatchCallback;
   private enabled = true;
   private inputTimer: number | null = null;
+  private timerGeneration = 0;
+  private pendingSearchField: HTMLElement | null = null;
   private active = false;
+  private destroyed = false;
 
   constructor(engine: TextSafetyEngine, onMatch: SearchMatchCallback) {
     this.engine = engine;
     this.onMatch = onMatch;
   }
 
+  private clearPendingInputTimer(): void {
+    this.timerGeneration += 1;
+    this.pendingSearchField = null;
+    if (this.inputTimer !== null) {
+      window.clearTimeout(this.inputTimer);
+      this.inputTimer = null;
+    }
+  }
+
   setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
+    const next = Boolean(enabled);
+    if (!next || this.enabled !== next) {
+      this.clearPendingInputTimer();
+    }
+    this.enabled = next;
   }
 
   start(): void {
@@ -104,6 +134,7 @@ export class SearchMonitor {
       return;
     }
     this.active = true;
+    this.destroyed = false;
 
     // Window-level capture runs before document/element page handlers.
     window.addEventListener('input', this.handleInput, true);
@@ -113,15 +144,13 @@ export class SearchMonitor {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.clearPendingInputTimer();
+
     if (!this.active) {
       return;
     }
     this.active = false;
-
-    if (this.inputTimer !== null) {
-      window.clearTimeout(this.inputTimer);
-      this.inputTimer = null;
-    }
 
     window.removeEventListener('input', this.handleInput, true);
     window.removeEventListener('keydown', this.handleKeyDown, true);
@@ -177,7 +206,12 @@ export class SearchMonitor {
   }
 
   private readonly handleInput = (event: Event): void => {
-    if (!this.enabled || this.engine.getActiveRuleCount() === 0 || this.isExtensionUiEvent(event)) {
+    if (
+      this.destroyed ||
+      !this.enabled ||
+      this.engine.getActiveRuleCount() === 0 ||
+      this.isExtensionUiEvent(event)
+    ) {
       return;
     }
 
@@ -186,16 +220,23 @@ export class SearchMonitor {
       return;
     }
 
-    if (this.inputTimer !== null) {
-      window.clearTimeout(this.inputTimer);
-    }
+    this.clearPendingInputTimer();
+    const scheduledGeneration = this.timerGeneration;
+    this.pendingSearchField = searchField;
 
     this.inputTimer = window.setTimeout(() => {
       this.inputTimer = null;
-      if (!this.enabled) {
+      const targetField = this.pendingSearchField;
+      this.pendingSearchField = null;
+      if (
+        this.destroyed ||
+        !this.enabled ||
+        scheduledGeneration !== this.timerGeneration ||
+        !targetField
+      ) {
         return;
       }
-      const query = this.readFieldValue(searchField);
+      const query = this.readFieldValue(targetField);
       if (!query) {
         return;
       }
@@ -208,6 +249,7 @@ export class SearchMonitor {
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
     if (
+      this.destroyed ||
       !this.enabled ||
       event.key !== 'Enter' ||
       this.engine.getActiveRuleCount() === 0 ||
@@ -236,12 +278,17 @@ export class SearchMonitor {
   };
 
   private readonly handleSubmit = (event: SubmitEvent): void => {
-    if (!this.enabled || this.engine.getActiveRuleCount() === 0 || this.isExtensionUiEvent(event)) {
+    if (
+      this.destroyed ||
+      !this.enabled ||
+      this.engine.getActiveRuleCount() === 0 ||
+      this.isExtensionUiEvent(event)
+    ) {
       return;
     }
 
     const target = this.getResolvedEventTarget(event);
-    if (!isHtmlForm(target)) {
+    if (!isHtmlForm(target) || !this.isVerifiedSearchForm(target)) {
       return;
     }
 
@@ -265,7 +312,12 @@ export class SearchMonitor {
   };
 
   private readonly handleClick = (event: MouseEvent): void => {
-    if (!this.enabled || this.engine.getActiveRuleCount() === 0 || this.isExtensionUiEvent(event)) {
+    if (
+      this.destroyed ||
+      !this.enabled ||
+      this.engine.getActiveRuleCount() === 0 ||
+      this.isExtensionUiEvent(event)
+    ) {
       return;
     }
 
@@ -274,27 +326,19 @@ export class SearchMonitor {
       return;
     }
 
-    // 1. Check search autocomplete/suggestion clicks linked to a search box.
+    // 1. Check search autocomplete/suggestion clicks strictly bound to a verified search box/context.
     const suggestionEl = rawTarget.closest?.(
-      '[role="option"], [role="listbox"] a, [role="listbox"] li, [role="listbox"] button, [aria-selected]'
+      '[role="option"], [role="listbox"] a, [role="listbox"] li, [role="listbox"] button'
     );
     if (suggestionEl) {
-      const searchContext =
-        suggestionEl.closest?.('form[role="search"], search, [role="search"]') ??
-        this.findNearestSearchContextFromPath(event);
-      const activeEl =
-        typeof document !== 'undefined' ? (document.activeElement as Element | null) : null;
-      const linkedField =
-        (searchContext ? this.findSearchFieldInContainer(searchContext) : null) ??
-        (activeEl ? this.resolveSearchField(activeEl) : null);
-
+      const linkedField = this.resolveSuggestionLinkedSearchField(suggestionEl, event);
       if (linkedField) {
-        const candidateText =
-          (suggestionEl.textContent ?? '').trim() || this.readFieldValue(linkedField);
-        const queryText = this.readFieldValue(linkedField);
+        const optionText = (suggestionEl.textContent ?? '').trim();
+        const fieldQuery = this.readFieldValue(linkedField);
+        const candidateText = optionText || fieldQuery;
         const detection =
           (candidateText ? this.engine.detectFirst(candidateText, 'search_submit') : null) ??
-          (queryText ? this.engine.detectFirst(queryText, 'search_submit') : null);
+          (fieldQuery ? this.engine.detectFirst(fieldQuery, 'search_submit') : null);
 
         if (detection) {
           event.preventDefault();
@@ -306,7 +350,7 @@ export class SearchMonitor {
       }
     }
 
-    // 2. Check submit buttons and custom search buttons inside search containers.
+    // 2. Check submit buttons and custom search buttons inside verified search containers.
     const button = rawTarget.closest?.(
       'button[type="submit"], input[type="submit"], button:not([type]), [role="button"][aria-label], [role="button"][title], search button, [role="search"] button, form[role="search"] button'
     );
@@ -314,25 +358,34 @@ export class SearchMonitor {
       return;
     }
 
-    if (
-      button.getAttribute('role') === 'button' &&
-      !button.closest?.('search, [role="search"], form[role="search"]')
-    ) {
-      const label = `${button.getAttribute('aria-label') ?? ''} ${button.getAttribute('title') ?? ''}`;
-      if (!SEARCH_ATTR_HINT_RE.test(label)) {
-        return;
-      }
-    }
+    const buttonLabel = `${button.getAttribute?.('aria-label') ?? ''} ${button.getAttribute?.('title') ?? ''}`;
+    const hasSearchButtonHint = SEARCH_ATTR_HINT_RE.test(buttonLabel);
 
-    const searchContainer =
-      button.closest?.('form') ??
-      button.closest?.('search, [role="search"]') ??
-      this.findNearestSearchContextFromPath(event);
-    if (!searchContainer) {
+    if (
+      button.getAttribute?.('role') === 'button' &&
+      !button.closest?.('search, [role="search"], form[role="search"]') &&
+      !hasSearchButtonHint
+    ) {
       return;
     }
 
-    const searchField = this.findSearchFieldInContainer(searchContainer);
+    const candidateContainer =
+      this.findVerifiedSearchContextFromPath(event) ??
+      button.closest?.('search, [role="search"]') ??
+      button.closest?.('form') ??
+      null;
+
+    if (!candidateContainer) {
+      return;
+    }
+
+    const containerVerified =
+      this.isVerifiedSearchContainer(candidateContainer) || hasSearchButtonHint;
+    if (!containerVerified) {
+      return;
+    }
+
+    const searchField = this.findSearchFieldInContainer(candidateContainer);
     if (!searchField) {
       return;
     }
@@ -351,19 +404,160 @@ export class SearchMonitor {
     }
   };
 
-  private findNearestSearchContextFromPath(event: Event): Element | null {
+  private resolveSuggestionLinkedSearchField(
+    suggestionEl: Element,
+    event: Event
+  ): HTMLElement | null {
+    const directContext =
+      suggestionEl.closest?.('search, [role="search"], form[role="search"]') ??
+      this.findVerifiedSearchContextFromPath(event);
+    if (directContext) {
+      const containedField = this.findSearchFieldInContainer(directContext);
+      if (containedField) {
+        return containedField;
+      }
+    }
+
+    // Detached autocomplete popups (e.g. body-level listbox) linked via aria-controls/aria-owns
+    // or actively driven by a verified combobox/search input.
+    const listbox = suggestionEl.closest?.('[role="listbox"]');
+    const listboxId = listbox?.id;
+
+    if (listboxId && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      try {
+        const controllers = document.querySelectorAll('[aria-controls], [aria-owns]');
+        for (let i = 0; i < controllers.length; i += 1) {
+          const ctrl = controllers[i];
+          if (!ctrl) continue;
+          const ids = `${ctrl.getAttribute('aria-controls') ?? ''} ${ctrl.getAttribute('aria-owns') ?? ''}`.trim();
+          if (ids && ids.split(/\s+/).includes(listboxId)) {
+            const linked = this.resolveSearchField(ctrl);
+            if (linked) {
+              return linked;
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed DOM queries.
+      }
+    }
+
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as Element | null) : null;
+    if (!activeEl) {
+      return null;
+    }
+    const activeSearchField = this.resolveSearchField(activeEl);
+    if (!activeSearchField) {
+      return null;
+    }
+
+    const controlledIds = `${activeSearchField.getAttribute('aria-controls') ?? ''} ${activeSearchField.getAttribute('aria-owns') ?? ''}`.trim();
+
+    if (listboxId && controlledIds && controlledIds.split(/\s+/).includes(listboxId)) {
+      return activeSearchField;
+    }
+
+    const isComboboxInput =
+      activeSearchField.getAttribute('role') === 'combobox' ||
+      activeSearchField.hasAttribute('aria-autocomplete') ||
+      Boolean(
+        activeSearchField.closest?.('search, [role="search"], form[role="search"]')
+      );
+
+    return isComboboxInput ? activeSearchField : null;
+  }
+
+  private findVerifiedSearchContextFromPath(event: Event): Element | null {
     const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
     for (const node of path) {
       if (!isElementNode(node)) {
         continue;
       }
-      const tag = node.tagName;
-      const role = node.getAttribute?.('role');
-      if (tag === 'FORM' || tag === 'SEARCH' || role === 'search') {
+      if (this.isVerifiedSearchContainer(node)) {
         return node;
       }
     }
     return null;
+  }
+
+  private isExcludedForm(form: Element): boolean {
+    if (form.getAttribute?.('role')?.toLowerCase() === 'search') {
+      return false;
+    }
+
+    try {
+      const hasPassword = form.querySelectorAll?.('input[type="password"]')?.length > 0;
+      if (hasPassword) {
+        return true;
+      }
+    } catch {
+      // Ignore querySelectorAll errors on custom elements.
+    }
+
+    const action = (form as HTMLFormElement).action ?? form.getAttribute?.('action') ?? '';
+    const descriptor = normalizeTokenText(
+      `${action} ${form.id ?? ''} ${form.className ?? ''} ${form.getAttribute?.('name') ?? ''} ${form.getAttribute?.('aria-label') ?? ''} ${form.getAttribute?.('data-testid') ?? ''}`
+    );
+
+    if (descriptor && EXCLUDED_FORM_CONTEXT_RE.test(descriptor)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private isVerifiedSearchForm(form: HTMLFormElement): boolean {
+    if (form.getAttribute?.('role')?.toLowerCase() === 'search') {
+      return true;
+    }
+
+    if (this.isExcludedForm(form)) {
+      return false;
+    }
+
+    const action = form.action ?? form.getAttribute?.('action') ?? '';
+    const descriptor = normalizeTokenText(
+      `${form.id ?? ''} ${form.className ?? ''} ${form.getAttribute?.('name') ?? ''} ${form.getAttribute?.('aria-label') ?? ''}`
+    );
+
+    if (SEARCH_FORM_ACTION_RE.test(action) || SEARCH_ATTR_HINT_RE.test(descriptor)) {
+      return true;
+    }
+
+    try {
+      const dedicatedInputs = form.querySelectorAll?.(
+        'input[type="search"], [role="searchbox"], input[enterkeyhint="search"], input[inputmode="search"]'
+      );
+      if (dedicatedInputs && dedicatedInputs.length > 0) {
+        return true;
+      }
+    } catch {
+      // Ignore querySelectorAll issues on synthetic form mocks.
+    }
+
+    return false;
+  }
+
+  private isVerifiedSearchContainer(el: Element): boolean {
+    const tag = el.tagName;
+    const role = el.getAttribute?.('role')?.toLowerCase();
+    if (tag === 'SEARCH' || role === 'search') {
+      return true;
+    }
+    if (isHtmlForm(el)) {
+      return this.isVerifiedSearchForm(el);
+    }
+    return false;
+  }
+
+  private hasExcludedFieldIdentity(el: Element): boolean {
+    const name = (el.getAttribute?.('name') ?? (el as HTMLInputElement).name ?? '').trim();
+    const id = (el.id ?? '').trim();
+    const autocomplete = (el.getAttribute?.('autocomplete') ?? '').trim();
+    const ariaLabel = (el.getAttribute?.('aria-label') ?? '').trim();
+    const tokens = normalizeTokenText(`${name} ${id} ${autocomplete} ${ariaLabel}`);
+    return Boolean(tokens && EXCLUDED_FORM_FIELD_RE.test(tokens));
   }
 
   private resolveSearchField(target: EventTarget | null, event?: Event): HTMLElement | null {
@@ -381,11 +575,7 @@ export class SearchMonitor {
         return null;
       }
 
-      if (type === 'search') {
-        return target;
-      }
-
-      if (target.getAttribute('role') === 'searchbox') {
+      if (type === 'search' || target.getAttribute('role') === 'searchbox') {
         return target;
       }
 
@@ -404,18 +594,30 @@ export class SearchMonitor {
     }
 
     if (isHtmlTextArea(target) || isEditableElement(target)) {
-      const role = target.getAttribute('role');
+      const role = target.getAttribute('role')?.toLowerCase();
       if (role === 'searchbox') {
         return target as HTMLElement;
+      }
+      if (this.hasExcludedFieldIdentity(target)) {
+        return null;
+      }
+      const owningForm = target.closest?.('form');
+      if (owningForm && isHtmlForm(owningForm) && this.isExcludedForm(owningForm)) {
+        return null;
       }
       if (target.closest?.('form[role="search"], search, [role="search"]')) {
         return target as HTMLElement;
       }
-      if (event) {
-        const ctx = this.findNearestSearchContextFromPath(event);
-        if (ctx && (ctx.tagName === 'SEARCH' || ctx.getAttribute?.('role') === 'search')) {
-          return target as HTMLElement;
-        }
+      if (event && this.findVerifiedSearchContextFromPath(event)) {
+        return target as HTMLElement;
+      }
+      if (
+        role === 'combobox' &&
+        SEARCH_ATTR_HINT_RE.test(
+          `${target.getAttribute('aria-label') ?? ''} ${target.getAttribute('placeholder') ?? ''}`
+        )
+      ) {
+        return target as HTMLElement;
       }
     }
 
@@ -423,62 +625,59 @@ export class SearchMonitor {
   }
 
   private hasSearchSemantics(input: HTMLInputElement, event?: Event): boolean {
-    const name = (input.name ?? '').trim().toLowerCase();
-    const id = (input.id ?? '').trim().toLowerCase();
+    if (this.hasExcludedFieldIdentity(input)) {
+      return false;
+    }
 
-    if (SEARCH_FIELD_NAMES.has(name) || SEARCH_FIELD_NAMES.has(id)) {
-      return true;
+    const enclosingForm =
+      input.form ?? (input.closest?.('form') as HTMLFormElement | null | undefined) ?? null;
+    if (enclosingForm && this.isExcludedForm(enclosingForm)) {
+      return false;
     }
 
     if (input.closest?.('form[role="search"], search, [role="search"]')) {
       return true;
     }
 
-    if (event) {
-      const pathContext = this.findNearestSearchContextFromPath(event);
-      if (
-        pathContext &&
-        (pathContext.tagName === 'SEARCH' || pathContext.getAttribute?.('role') === 'search')
-      ) {
-        return true;
-      }
+    if (event && this.findVerifiedSearchContextFromPath(event)) {
+      return true;
     }
 
-    // Never classify explicit login/contact/comment/checkout fields as search boxes.
-    const identityTokens = `${name} ${id} ${input.getAttribute('autocomplete') ?? ''}`.replace(
-      /[_-]+/g,
-      ' '
-    );
-    if (EXCLUDED_FORM_FIELD_RE.test(identityTokens)) {
-      return false;
-    }
-
+    const name = (input.name ?? '').trim().toLowerCase();
+    const id = (input.id ?? '').trim().toLowerCase();
     const ariaLabel = input.getAttribute('aria-label') ?? '';
     const placeholder = input.getAttribute('placeholder') ?? '';
     const title = input.getAttribute('title') ?? '';
 
-    if (
-      SEARCH_ATTR_HINT_RE.test(ariaLabel) ||
-      SEARCH_ATTR_HINT_RE.test(placeholder) ||
-      SEARCH_ATTR_HINT_RE.test(title)
-    ) {
+    const hasExplicitName =
+      EXPLICIT_SEARCH_FIELD_NAMES.has(name) || EXPLICIT_SEARCH_FIELD_NAMES.has(id);
+    if (hasExplicitName) {
       return true;
     }
 
-    const form = input.form;
+    const hasAttributeSearchHint =
+      SEARCH_ATTR_HINT_RE.test(ariaLabel) ||
+      SEARCH_ATTR_HINT_RE.test(placeholder) ||
+      SEARCH_ATTR_HINT_RE.test(title);
+
+    const hasComboboxHint =
+      input.getAttribute('role') === 'combobox' || input.hasAttribute('aria-autocomplete');
+
+    const verifiedFormContext = Boolean(enclosingForm && this.isVerifiedSearchForm(enclosingForm));
+
     if (
-      form &&
-      SEARCH_ATTR_HINT_RE.test(
-        `${form.action ?? ''} ${form.className ?? ''} ${form.id ?? ''} ${form.getAttribute('aria-label') ?? ''}`
-      )
+      AMBIGUOUS_SEARCH_FIELD_NAMES.has(name) ||
+      AMBIGUOUS_SEARCH_FIELD_NAMES.has(id)
     ) {
-      // Avoid flagging hidden/auxiliary text inputs inside search forms unless it's a combobox/search input.
-      if (
-        input.getAttribute('role') === 'combobox' ||
-        input.hasAttribute('aria-autocomplete')
-      ) {
-        return true;
-      }
+      return verifiedFormContext || hasAttributeSearchHint || hasComboboxHint;
+    }
+
+    if (hasAttributeSearchHint) {
+      return true;
+    }
+
+    if (verifiedFormContext && hasComboboxHint) {
+      return true;
     }
 
     return false;

@@ -43,6 +43,7 @@ import type {
   ContentDiagnosticsResponseData,
   ExtensionMessage,
   ForegroundLockStatusResponseData,
+  LockDiagnosticsResponseData,
   MessageResponse,
   OptionsSectionId,
   ProtectionLockOperationResponseData,
@@ -656,6 +657,24 @@ export default function App() {
     error?: string;
   }> => {
     try {
+      let lockDiagnostics: LockDiagnosticsResponseData | null = null;
+      let lockError: string | null = null;
+      try {
+        const lockRes = (await browser.runtime.sendMessage({
+          type: 'GET_LOCK_DIAGNOSTICS',
+        })) as MessageResponse<LockDiagnosticsResponseData> | undefined;
+        if (lockRes?.ok) {
+          lockDiagnostics = lockRes.data;
+        } else if (lockRes && !lockRes.ok) {
+          lockError = lockRes.error;
+        }
+      } catch {
+        lockDiagnostics = protectionLockController.getLockDiagnosticsSnapshot();
+      }
+
+      let contentDiagnostics: ContentDiagnosticsResponseData | null = null;
+      let contentError: string | null = null;
+
       const tabs = await browser.tabs.query({ currentWindow: true });
       const candidates = tabs
         .filter((tab) => typeof tab.id === 'number' && /^https?:\/\//i.test(tab.url ?? ''))
@@ -663,20 +682,33 @@ export default function App() {
 
       const targetTab = candidates[0];
       if (!targetTab?.id) {
-        return {
-          ok: false,
-          error: 'No active HTTP/HTTPS webpage tab found in this window.',
-        };
+        contentError = 'No active HTTP/HTTPS webpage tab found in this window.';
+      } else {
+        try {
+          const response = (await browser.tabs.sendMessage(targetTab.id, {
+            type: 'GET_CONTENT_DIAGNOSTICS',
+          })) as MessageResponse<ContentDiagnosticsResponseData> | undefined;
+          if (response?.ok) {
+            contentDiagnostics = response.data;
+          } else {
+            contentError =
+              response && !response.ok
+                ? response.error
+                : 'Unable to read diagnostics from tab.';
+          }
+        } catch {
+          contentError =
+            'Reload the webpage tab after enabling diagnostics to inspect its timeline.';
+        }
       }
 
-      const response = (await browser.tabs.sendMessage(targetTab.id, {
-        type: 'GET_CONTENT_DIAGNOSTICS',
-      })) as MessageResponse<ContentDiagnosticsResponseData> | undefined;
-
-      if (!response?.ok) {
+      if (!contentDiagnostics && !lockDiagnostics) {
         return {
           ok: false,
-          error: response && !response.ok ? response.error : 'Unable to read diagnostics from tab.',
+          error:
+            contentError ??
+            lockError ??
+            'No active diagnostic timeline available.',
         };
       }
 
@@ -684,7 +716,8 @@ export default function App() {
         ok: true,
         json: JSON.stringify(
           {
-            ...response.data,
+            ...(contentDiagnostics ? { contentDiagnostics } : {}),
+            ...(lockDiagnostics ? { lockDiagnostics } : {}),
             exportedAt: new Date().toISOString(),
           },
           null,
@@ -795,6 +828,12 @@ export default function App() {
                   </span>
                   <span>
                     Built-in: {builtInStatus.active ? 'Active' : 'Paused'}
+                  </span>
+                  <span className="mx-1.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>
+                    Lock: {settings.protectionLock.enabled ? 'Active' : 'Off'}
                   </span>
                   <span className="mx-1.5" aria-hidden="true">
                     ·

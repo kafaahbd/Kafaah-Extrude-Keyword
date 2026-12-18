@@ -80,6 +80,7 @@ export type ExtensionMessage =
         detection: DetectionResult;
         url: string;
         documentKey: string;
+        navigationGeneration?: number;
       };
     }
   | {
@@ -127,6 +128,9 @@ export type ExtensionMessage =
     }
   | {
       type: 'GET_CONTENT_DIAGNOSTICS';
+    }
+  | {
+      type: 'GET_LOCK_DIAGNOSTICS';
     }
   | {
       type: 'GET_BUILT_IN_PROTECTION_STATUS';
@@ -270,6 +274,7 @@ export type VisualReminderResponseData = VisualReminderPayload;
 export type SoundStatusResponseData = AudioPlaybackStatus;
 export type WebsiteDnrStatusResponseData = WebsiteDnrSyncStatus;
 export type ContentDiagnosticsResponseData = DiagnosticSnapshot;
+export type LockDiagnosticsResponseData = DiagnosticSnapshot;
 export type BuiltInProtectionStatusResponseData = BuiltInProtectionStatus;
 export interface WebsiteAccessCheckResponseData {
   blocked: boolean;

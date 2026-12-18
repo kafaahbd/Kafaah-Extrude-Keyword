@@ -2,6 +2,7 @@ import { browser } from 'wxt/browser';
 import { isExtensionContextValid, logDevWarning } from '../browser/browser-adapter';
 import { DomMonitor } from '../content/dom-monitor';
 import { PageScanner } from '../content/page-scanner';
+import { ProtectionCoordinator } from '../content/protection-coordinator';
 import { ProtectionOverlay } from '../content/protection-overlay';
 import { SearchMonitor } from '../content/search-monitor';
 import { BlockDecisionEngine } from '../engine/block-decision-engine';
@@ -27,7 +28,6 @@ import { isUrlWhitelisted, validateSettings } from '../storage/settings-reposito
 import { storageService } from '../storage/storage-service';
 
 const GO_BACK_IPC_TIMEOUT_MS = 1200;
-const GO_BACK_URL_CHECK_MS = 450;
 
 function hasCoreProtectionSettingsChanged(
   prev: ExtensionSettings,
@@ -65,41 +65,11 @@ export default defineContentScript({
 
     let currentSettings: ExtensionSettings = { ...DEFAULT_SETTINGS };
     let currentKeywords: KeywordEntry[] = [];
-    let currentUrl = window.location.href;
     let isInitialized = false;
     let isCleanedUp = false;
-    let goBackFallbackTimer: number | null = null;
     let detachRetryTimer: number | null = null;
     let recentDetachCount = 0;
     let lastDetachWindowStart = 0;
-
-    const getDocumentKey = (): string => currentUrl;
-
-    const isSiteWhitelisted = (): boolean =>
-      isUrlWhitelisted(currentUrl, currentSettings.whitelist);
-
-    const shouldMonitorSearch = (): boolean =>
-      !isCleanedUp &&
-      isInitialized &&
-      currentSettings.protectionEnabled &&
-      currentSettings.searchProtectionEnabled &&
-      !isSiteWhitelisted() &&
-      !overlay.isActive();
-
-    const shouldMonitorPage = (): boolean =>
-      !isCleanedUp &&
-      isInitialized &&
-      currentSettings.protectionEnabled &&
-      currentSettings.pageProtectionEnabled &&
-      !isSiteWhitelisted() &&
-      !overlay.isActive();
-
-    const clearGoBackFallbackTimer = (): void => {
-      if (goBackFallbackTimer !== null) {
-        window.clearTimeout(goBackFallbackTimer);
-        goBackFallbackTimer = null;
-      }
-    };
 
     const sendRuntimeMessage = async <T>(
       message: ExtensionMessage,
@@ -138,6 +108,8 @@ export default defineContentScript({
     const sendBoundedGoBackRequest = async (
       detection: DetectionResult,
       documentKey: string,
+      url: string,
+      navigationGeneration: number,
       traceId?: string
     ): Promise<MessageResponse<GoBackResponseData> | null> => {
       let timeoutId: number | null = null;
@@ -147,8 +119,9 @@ export default defineContentScript({
             type: 'REQUEST_GO_BACK',
             payload: {
               detection,
-              url: currentUrl,
+              url,
               documentKey,
+              navigationGeneration,
             },
           },
           traceId
@@ -164,27 +137,67 @@ export default defineContentScript({
       }
     };
 
-    const createOverlayCallbacks = (
-      detection: DetectionResult,
-      documentKey: string
-    ) => ({
-      onGoBack: async () => {
-        void sendRuntimeMessage({ type: 'REQUEST_STOP_SOUND' });
-        const response = await sendBoundedGoBackRequest(detection, documentKey);
-        if (response?.ok && response.data.navigated) {
-          return { navigated: true, reason: response.data.reason };
-        }
-        return {
-          navigated: false,
-          reason: response?.ok ? response.data.reason : 'navigation_failed',
-        };
+    let searchMonitor: SearchMonitor;
+    let domMonitor: DomMonitor;
+
+    const coordinator = new ProtectionCoordinator({
+      safetyEngine,
+      decisionEngine,
+      pageScanner,
+      overlay,
+      diagnostics,
+      getInitialUrl: () => window.location.href,
+      getLiveUrl: () => window.location.href,
+      getHistoryLength: () => window.history.length,
+      isContextValid: () => isExtensionContextValid(),
+      setTimeoutFn: (fn, ms) => ctx.setTimeout(fn, ms),
+      clearTimeoutFn: (id) => window.clearTimeout(id),
+      onSyncSearchMonitor: (enabled) => {
+        searchMonitor.setEnabled(enabled);
       },
-      onOpenSettings: () => {
-        void sendRuntimeMessage({
-          type: 'OPEN_OPTIONS_PAGE',
-          payload: { section: 'keywords' },
-        });
+      onNotifyDomReady: () => {
+        domMonitor.notifyConfigurationReady();
       },
+      onDomSyncUrl: (url) => {
+        domMonitor.syncUrl(url);
+      },
+      onSendGoBack: (detection, documentKey, url, navigationGeneration, traceId) =>
+        sendBoundedGoBackRequest(
+          detection,
+          documentKey,
+          url,
+          navigationGeneration,
+          traceId
+        ),
+      onReportDetection: (detection, documentKey, url, traceId) =>
+        sendRuntimeMessage(
+          {
+            type: 'REPORT_DETECTION',
+            payload: {
+              detection,
+              url,
+              documentKey,
+            },
+          },
+          traceId
+        ),
+      onFetchVisualReminder: (traceId) =>
+        sendRuntimeMessage<VisualReminderResponseData>(
+          { type: 'GET_VISUAL_REMINDER' },
+          traceId
+        ),
+      onTriggerAudio: (detection, documentKey, traceId) =>
+        sendRuntimeMessage<SoundStatusResponseData>(
+          {
+            type: 'TRIGGER_INTERVENTION_AUDIO',
+            payload: {
+              detection,
+              action: 'block_page',
+              documentKey,
+            },
+          },
+          traceId
+        ),
       onPlaySound: async (): Promise<AudioPlaybackStatus> => {
         const response = await sendRuntimeMessage<SoundStatusResponseData>({
           type: 'REQUEST_PLAY_SOUND',
@@ -197,275 +210,67 @@ export default defineContentScript({
           started: false,
           playing: false,
           blockedByAutoplay: false,
-          soundEnabled: currentSettings.intervention.soundEnabled,
-          soundType: currentSettings.intervention.soundType,
+          soundEnabled: coordinator.getSettings().intervention.soundEnabled,
+          soundType: coordinator.getSettings().intervention.soundType,
           reason: 'sound_request_failed',
         };
       },
       onStopSound: async () => {
         await sendRuntimeMessage({ type: 'REQUEST_STOP_SOUND' });
       },
+      onOpenSettings: () => {
+        void sendRuntimeMessage({
+          type: 'OPEN_OPTIONS_PAGE',
+          payload: { section: 'keywords' },
+        });
+      },
     });
 
-    const showProtectionScreen = (
-      detection: DetectionResult,
-      fallbackNotice?: string,
-      options: {
-        triggerAudio?: boolean;
-        promoteExisting?: boolean;
-        traceId?: string;
-        skipReport?: boolean;
-      } = {}
-    ): void => {
-      const documentKey = getDocumentKey();
-      const callbacks = createOverlayCallbacks(detection, documentKey);
-
-      const mounted = options.promoteExisting
-        ? overlay.promoteTransitionCover(detection, callbacks, fallbackNotice)
-        : overlay.show(detection, callbacks, fallbackNotice);
-
-      if (!mounted) {
-        decisionEngine.markMountFailed(documentKey);
-        diagnostics.record('overlay_mounted', {
-          traceId: options.traceId,
-          ok: false,
-          reason: 'mount_failed',
-        });
-        return;
-      }
-
-      decisionEngine.markBlocked(documentKey);
-      diagnostics.record('overlay_mounted', {
-        traceId: options.traceId,
-        ok: true,
-        source: detection.detectionSource,
-      });
-
-      // Hydrate visual reminder independently so audio setup never delays visual display.
-      void sendRuntimeMessage<VisualReminderResponseData>(
-        { type: 'GET_VISUAL_REMINDER' },
-        options.traceId
-      ).then((response) => {
-        if (!isCleanedUp && response?.ok) {
-          overlay.updateVisualReminder(response.data);
-          diagnostics.record('visual_reminder_hydrated', {
-            traceId: options.traceId,
-            ok: true,
-            reason: response.data.type,
-          });
-        } else if (!isCleanedUp) {
-          diagnostics.record('visual_reminder_hydrated', {
-            traceId: options.traceId,
-            ok: false,
-            reason: 'visual_fetch_failed',
-          });
-        }
-      });
-
-      const soundConfigured =
-        currentSettings.intervention.soundEnabled &&
-        currentSettings.intervention.soundType !== 'none';
-
-      if (options.triggerAudio !== false && soundConfigured) {
-        void sendRuntimeMessage<SoundStatusResponseData>(
-          {
-            type: 'TRIGGER_INTERVENTION_AUDIO',
-            payload: {
-              detection,
-              action: 'block_page',
-              documentKey,
-            },
-          },
-          options.traceId
-        ).then((response) => {
-          if (!isCleanedUp && response?.ok) {
-            overlay.updateAudioStatus(response.data);
-            diagnostics.record('audio_status_settled', {
-              traceId: options.traceId,
-              ok: response.data.started,
-              reason: response.data.reason,
-            });
-          } else if (!isCleanedUp) {
-            diagnostics.record('audio_status_settled', {
-              traceId: options.traceId,
-              ok: false,
-              reason: 'audio_ipc_failed',
-            });
-          }
-        });
-      } else {
-        if (soundConfigured) {
-          overlay.updateAudioStatus({
-            started: false,
-            playing: false,
-            blockedByAutoplay: false,
-            soundEnabled: true,
-            soundType: currentSettings.intervention.soundType,
-            reason: 'ready',
-          });
-        }
-        if (!options.skipReport) {
-          void sendRuntimeMessage(
-            {
-              type: 'REPORT_DETECTION',
-              payload: {
-                detection,
-                url: currentUrl,
-                documentKey,
-              },
-            },
-            options.traceId
-          );
-        }
-      }
-    };
-
-    const handleDetection = async (
-      detection: DetectionResult,
-      traceId?: string
-    ): Promise<void> => {
-      if (isCleanedUp || !isExtensionContextValid() || isSiteWhitelisted()) {
-        return;
-      }
-
-      const activeTraceId = traceId || diagnostics.createTraceId('det');
-      const documentKey = getDocumentKey();
-      const matchedEntry = currentKeywords.find(
-        (entry) => entry.id === detection.matchedKeywordId
-      );
-
-      const decision = decisionEngine.evaluate({
-        detection,
-        settings: currentSettings,
-        keywordEntry: matchedEntry,
-        documentKey,
-      });
-
-      diagnostics.record('block_decision_completed', {
-        traceId: activeTraceId,
-        action: decision.action,
-        reason: decision.reason,
-        ok: decision.shouldBlock,
-      });
-
-      if (!decision.shouldBlock || !decision.detection) {
-        return;
-      }
-
-      if (decision.action === 'go_back') {
-        if (window.history.length <= 1) {
-          decisionEngine.markGoBackFailed(documentKey);
-          showProtectionScreen(
-            decision.detection,
-            'Previous page history was unavailable, so this page was blocked instead.',
-            { triggerAudio: true, traceId: activeTraceId }
-          );
-          return;
-        }
-
-        // Cover the viewport immediately so harmful content is not exposed during IPC.
-        const covered = overlay.showTransitionCover();
-        diagnostics.record('overlay_mounted', {
-          traceId: activeTraceId,
-          ok: covered,
-          reason: covered ? 'transition_cover' : 'transition_cover_failed',
-        });
-
-        const goBackResponse = await sendBoundedGoBackRequest(
-          decision.detection,
-          documentKey,
-          activeTraceId
-        );
-
-        if (isCleanedUp) {
-          return;
-        }
-
-        // URL might have already changed while awaiting Go Back.
-        if (window.location.href !== currentUrl) {
-          domMonitor.syncUrl(window.location.href);
-          return;
-        }
-
-        if (!goBackResponse || !goBackResponse.ok || !goBackResponse.data.navigated) {
-          decisionEngine.markGoBackFailed(documentKey);
-          showProtectionScreen(
-            decision.detection,
-            'Unable to navigate back cleanly. The page has been blocked instead.',
-            {
-              triggerAudio: true,
-              promoteExisting: covered,
-              traceId: activeTraceId,
-              skipReport: true,
-            }
-          );
-          return;
-        }
-
-        clearGoBackFallbackTimer();
-        goBackFallbackTimer = ctx.setTimeout(() => {
-          goBackFallbackTimer = null;
-          if (
-            !isCleanedUp &&
-            window.location.href === currentUrl &&
-            (!overlay.isActive() || overlay.isTransitionCoverActive())
-          ) {
-            decisionEngine.markGoBackFailed(documentKey);
-            showProtectionScreen(
-              decision.detection!,
-              'Navigation remained on this page, so protection overlay was activated.',
-              {
-                triggerAudio: true,
-                promoteExisting: true,
-                traceId: activeTraceId,
-                skipReport: true,
-              }
-            );
-          }
-        }, GO_BACK_URL_CHECK_MS);
-
-        return;
-      }
-
-      showProtectionScreen(decision.detection, undefined, {
-        triggerAudio: true,
-        traceId: activeTraceId,
-      });
-    };
-
-    const searchMonitor = new SearchMonitor(safetyEngine, (detection) => {
+    searchMonitor = new SearchMonitor(safetyEngine, (detection) => {
       const traceId = diagnostics.createTraceId('search');
       diagnostics.record('match_found', {
         traceId,
         source: detection.detectionSource,
         matchRule: detection.matchRule,
       });
-      void handleDetection(detection, traceId);
+      void coordinator.handleDetection(
+        {
+          ...detection,
+          documentGeneration: coordinator.getNavigationGeneration(),
+        },
+        traceId
+      );
     });
 
-    const domMonitor = new DomMonitor(pageScanner, {
+    domMonitor = new DomMonitor(pageScanner, {
       onDetection: (detection, traceId) => {
-        void handleDetection(detection, traceId);
+        void coordinator.handleDetection(
+          {
+            ...detection,
+            documentGeneration: coordinator.getNavigationGeneration(),
+          },
+          traceId
+        );
       },
       onUrlChanged: (newUrl) => {
-        clearGoBackFallbackTimer();
-        decisionEngine.resetDocument(currentUrl);
-        currentUrl = newUrl;
-        if (overlay.isActive()) {
-          overlay.remove();
-        }
-        applyConfiguration();
+        coordinator.handleUrlChange(newUrl);
       },
       onOverlayDetached: () => {
-        if (isCleanedUp || !isInitialized || isSiteWhitelisted()) {
+        if (
+          isCleanedUp ||
+          !isInitialized ||
+          isUrlWhitelisted(
+            coordinator.getCurrentUrl(),
+            coordinator.getSettings().whitelist
+          )
+        ) {
           return;
         }
-        const documentKey = getDocumentKey();
+        const documentKey = coordinator.getDocumentKey();
         if (!decisionEngine.isDocumentBlocked(documentKey)) {
           return;
         }
 
-        // Clean overlay internal references without breaking loop-prevention history.
         if (!overlay.isActive()) {
           overlay.remove();
         }
@@ -492,31 +297,26 @@ export default defineContentScript({
         }
       },
       isConfigReady: () => isInitialized,
-      shouldScan: () => shouldMonitorPage(),
+      shouldScan: () => coordinator.shouldMonitorPage(),
       diagnostics,
     });
 
-    const applyConfiguration = (): void => {
-      if (isCleanedUp) {
+    const handleSameUrlSpaSignal = (): void => {
+      if (isCleanedUp || !isInitialized) {
         return;
       }
-
-      safetyEngine.setBuiltInProtectionEnabled(currentSettings.protectionEnabled);
-      safetyEngine.updateKeywords(currentKeywords);
-      pageScanner.clearCache();
-      searchMonitor.setEnabled(shouldMonitorSearch());
-
-      if (!currentSettings.protectionEnabled || isSiteWhitelisted()) {
-        clearGoBackFallbackTimer();
-        if (overlay.isActive()) {
-          overlay.remove();
-        }
-        decisionEngine.resetDocument(getDocumentKey());
-        return;
+      const liveUrl = window.location.href;
+      if (liveUrl === coordinator.getCurrentUrl()) {
+        coordinator.handleSameUrlRouteTransition();
       }
-
-      domMonitor.notifyConfigurationReady();
     };
+
+    window.addEventListener('popstate', handleSameUrlSpaSignal, false);
+    window.addEventListener('hashchange', handleSameUrlSpaSignal, false);
+    const navApi = (window as unknown as { navigation?: EventTarget }).navigation;
+    if (navApi && typeof navApi.addEventListener === 'function') {
+      navApi.addEventListener('currententrychange', handleSameUrlSpaSignal);
+    }
 
     const loadInitialState = async (): Promise<void> => {
       // Fast local read directly from storage with background fallback.
@@ -549,7 +349,7 @@ export default defineContentScript({
       });
 
       isInitialized = true;
-      applyConfiguration();
+      coordinator.initializeState(currentSettings, currentKeywords);
     };
 
     const unsubscribeStorage = storageService.subscribe((changes) => {
@@ -557,26 +357,25 @@ export default defineContentScript({
         return;
       }
 
-      let shouldReapply = false;
+      let coreChanged = false;
 
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.SETTINGS)) {
         const nextSettings = validateSettings(changes[STORAGE_KEYS.SETTINGS]);
         diagnostics.setEnabled(nextSettings.diagnosticsEnabled);
         if (hasCoreProtectionSettingsChanged(currentSettings, nextSettings)) {
-          shouldReapply = true;
+          coreChanged = true;
         }
         currentSettings = nextSettings;
       }
 
       if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.KEYWORDS)) {
         currentKeywords = validateKeywordList(changes[STORAGE_KEYS.KEYWORDS]);
-        shouldReapply = true;
+        coreChanged = true;
       }
 
-      if (shouldReapply) {
-        decisionEngine.resetDocument(getDocumentKey());
-        applyConfiguration();
-      }
+      coordinator.updateConfiguration(currentSettings, currentKeywords, {
+        coreChanged,
+      });
     });
 
     const handleRuntimeMessage = (
@@ -622,10 +421,14 @@ export default defineContentScript({
         return;
       }
       isCleanedUp = true;
-      clearGoBackFallbackTimer();
       if (detachRetryTimer !== null) {
         window.clearTimeout(detachRetryTimer);
         detachRetryTimer = null;
+      }
+      window.removeEventListener('popstate', handleSameUrlSpaSignal, false);
+      window.removeEventListener('hashchange', handleSameUrlSpaSignal, false);
+      if (navApi && typeof navApi.removeEventListener === 'function') {
+        navApi.removeEventListener('currententrychange', handleSameUrlSpaSignal);
       }
       try {
         if (isExtensionContextValid() && browser?.runtime?.onMessage) {
@@ -637,8 +440,7 @@ export default defineContentScript({
       searchMonitor.destroy();
       domMonitor.destroy();
       unsubscribeStorage();
-      overlay.remove();
-      decisionEngine.clearAll();
+      coordinator.destroy();
     };
 
     ctx.onInvalidated(cleanup);

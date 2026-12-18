@@ -140,7 +140,8 @@ async function routeMessage(
       const goBackResult: GoBackResponseData =
         await navigationController.handleGoBackRequest(
           senderTabId,
-          message.payload.documentKey
+          message.payload.documentKey,
+          message.payload.navigationGeneration
         );
       return { ok: true, data: goBackResult };
     }
@@ -181,6 +182,21 @@ async function routeMessage(
         categoryName: result.matchedCategory,
       };
       return { ok: true, data };
+    }
+
+    case 'GET_LOCK_DIAGNOSTICS': {
+      const settings = await settingsRepository.getSettings();
+      protectionLockController.setDiagnosticsEnabled(settings.diagnosticsEnabled);
+      if (!settings.diagnosticsEnabled) {
+        return {
+          ok: false,
+          error: 'Diagnostics mode is disabled. Enable it in Data & Reset settings first.',
+        };
+      }
+      return {
+        ok: true,
+        data: protectionLockController.getLockDiagnosticsSnapshot(),
+      };
     }
 
     case 'GET_BUILT_IN_PROTECTION_STATUS': {

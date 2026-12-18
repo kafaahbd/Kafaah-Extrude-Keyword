@@ -445,7 +445,9 @@ export default function App() {
                   ? 'Lock (verification required)'
                   : activePendingActions.length > 0
                     ? `Lock (${activePendingActions.length} pending)`
-                    : 'Lock policy'}
+                    : settings.protectionLock.enabled
+                      ? 'Lock: Active'
+                      : 'Lock: Off'}
               </button>
             </div>
           )}

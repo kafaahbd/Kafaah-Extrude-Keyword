@@ -5,6 +5,7 @@ import type {
 import {
   APP_NAME,
   EXTENSION_UI_ATTR,
+  LIMITS,
   OVERLAY_HOST_ID,
 } from '../shared/constants';
 import type { DetectionResult, DetectionSource } from '../shared/types';
@@ -23,6 +24,32 @@ const SOURCE_LABELS: Record<DetectionSource, string> = {
   page_content: 'Webpage content',
   dynamic_mutation: 'Loaded page content',
 };
+
+function formatRuleSourceLabel(detection: DetectionResult): string {
+  return detection.ruleSource === 'built_in'
+    ? 'Built-in Adult Protection'
+    : 'My Custom Keywords';
+}
+
+function formatDisplayMatchedPhrase(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed) {
+    return 'Unspecified rule';
+  }
+  const maxLen = LIMITS.MAX_OVERLAY_PHRASE_LENGTH;
+  if (collapsed.length <= maxLen) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, maxLen).trimEnd()}...`;
+}
+
+function formatOverlayExplanation(detection: DetectionResult): string {
+  const sourceLabel = (SOURCE_LABELS[detection.detectionSource] ?? 'webpage').toLowerCase();
+  if (detection.ruleSource === 'built_in') {
+    return `Built-in Adult Protection matched this phrase in the ${sourceLabel}. Access to the underlying page is paused.`;
+  }
+  return `A rule from My Custom Keywords matched in the ${sourceLabel}. Access to the underlying page is paused.`;
+}
 
 const OVERLAY_STYLES = `
   :host {
@@ -217,6 +244,8 @@ const OVERLAY_STYLES = `
     color: #0f172a;
     font-weight: 600;
     text-align: right;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .kafaah-feedback {
@@ -335,6 +364,7 @@ export class ProtectionOverlay {
   private previousOverflow: string | null = null;
   private interactionGuardActive = false;
   private activeCallbacks: OverlayCallbacks | null = null;
+  private activeDetection: DetectionResult | null = null;
   private transitionCoverMode = false;
 
   isActive(): boolean {
@@ -343,6 +373,10 @@ export class ProtectionOverlay {
 
   isTransitionCoverActive(): boolean {
     return this.isActive() && this.transitionCoverMode;
+  }
+
+  getActiveDetection(): DetectionResult | null {
+    return this.isActive() && !this.transitionCoverMode ? this.activeDetection : null;
   }
 
   /**
@@ -417,6 +451,7 @@ export class ProtectionOverlay {
     this.hostElement = host;
     this.shadowRoot = shadow;
     this.backdropElement = backdrop;
+    this.activeDetection = null;
     this.transitionCoverMode = true;
     return true;
   }
@@ -431,6 +466,24 @@ export class ProtectionOverlay {
     fallbackNotice?: string
   ): boolean {
     if (this.isActive() && this.transitionCoverMode && this.shadowRoot) {
+      this.transitionCoverMode = false;
+      this.activeCallbacks = callbacks;
+      this.renderFullCardIntoBackdrop(detection, callbacks, fallbackNotice);
+      return this.isActive();
+    }
+    return this.show(detection, callbacks, fallbackNotice);
+  }
+
+  /**
+   * Updates the currently mounted protection overlay in-place when rules change and a
+   * different valid match remains active, preventing any unmounted flash of underlying content.
+   */
+  updateDisplayedDetection(
+    detection: DetectionResult,
+    callbacks: OverlayCallbacks,
+    fallbackNotice?: string
+  ): boolean {
+    if (this.isActive() && this.shadowRoot && this.backdropElement) {
       this.transitionCoverMode = false;
       this.activeCallbacks = callbacks;
       this.renderFullCardIntoBackdrop(detection, callbacks, fallbackNotice);
@@ -512,6 +565,7 @@ export class ProtectionOverlay {
       return;
     }
 
+    this.activeDetection = detection;
     backdrop.replaceChildren();
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
@@ -542,8 +596,7 @@ export class ProtectionOverlay {
 
     const description = document.createElement('p');
     description.className = 'kafaah-description';
-    description.textContent =
-      'A keyword or phrase from your local protection list was detected on this page. Access to the underlying page is paused.';
+    description.textContent = formatOverlayExplanation(detection);
 
     const reminderSlot = document.createElement('div');
     reminderSlot.className = 'kafaah-reminder-slot';
@@ -551,6 +604,15 @@ export class ProtectionOverlay {
 
     const details = document.createElement('div');
     details.className = 'kafaah-details';
+    details.appendChild(
+      this.createDetailRow(
+        'Matched phrase',
+        formatDisplayMatchedPhrase(detection.matchedKeyword || detection.matchedPhrase)
+      )
+    );
+    details.appendChild(
+      this.createDetailRow('Rule source', formatRuleSourceLabel(detection))
+    );
     details.appendChild(
       this.createDetailRow('Detected in', SOURCE_LABELS[detection.detectionSource])
     );
@@ -705,6 +767,7 @@ export class ProtectionOverlay {
     this.playSoundBtn = null;
     this.stopSoundBtn = null;
     this.activeCallbacks = null;
+    this.activeDetection = null;
     this.transitionCoverMode = false;
     this.unlockPageInteractions();
   }

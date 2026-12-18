@@ -157,25 +157,125 @@ export function validateSettings(raw: unknown): ExtensionSettings {
   };
 }
 
+interface MigrationStateRecord {
+  protectionLockDefaultsV411a?: boolean;
+  userConfiguredProtectionLock?: boolean;
+}
+
+function readMigrationState(raw: unknown): MigrationStateRecord {
+  if (!raw || typeof raw !== 'object') {
+    return {};
+  }
+  const rec = raw as Record<string, unknown>;
+  return {
+    protectionLockDefaultsV411a: rec.protectionLockDefaultsV411a === true,
+    userConfiguredProtectionLock: rec.userConfiguredProtectionLock === true,
+  };
+}
+
+/**
+ * Identifies uncustomized Protection Lock values automatically created by v0.3.0
+ * (where enabled=true, deactivationDelayMinutes=15, keywordRemovalDelayMinutes=15, maxDelayMinutes=1440)
+ * or missing altogether from pre-Phase-4 storage.
+ */
+function isLegacyAutoProtectionLockDefault(rawLock: unknown): boolean {
+  if (rawLock === undefined || rawLock === null || typeof rawLock !== 'object') {
+    return true;
+  }
+  const rec = rawLock as Record<string, unknown>;
+  return (
+    rec.enabled === true &&
+    rec.deactivationDelayMinutes === 15 &&
+    rec.keywordRemovalDelayMinutes === 15 &&
+    rec.maxDelayMinutes === 1440
+  );
+}
+
 class SettingsRepository {
   async getSettings(): Promise<ExtensionSettings> {
-    const raw = await storageService.get<unknown>(STORAGE_KEYS.SETTINGS, null);
-    return validateSettings(raw);
+    const stored = await storageService.getMany([
+      STORAGE_KEYS.SETTINGS,
+      STORAGE_KEYS.MIGRATIONS,
+    ]);
+    const rawSettings = stored[STORAGE_KEYS.SETTINGS];
+    if (rawSettings === undefined || rawSettings === null) {
+      return validateSettings(null);
+    }
+
+    const migrations = readMigrationState(stored[STORAGE_KEYS.MIGRATIONS]);
+    if (!migrations.protectionLockDefaultsV411a) {
+      return this.migrateExistingSettings(rawSettings, migrations);
+    }
+
+    return validateSettings(rawSettings);
   }
 
   async ensureInitialized(): Promise<ExtensionSettings> {
-    const raw = await storageService.get<unknown>(STORAGE_KEYS.SETTINGS, null);
-    if (raw === null) {
+    const stored = await storageService.getMany([
+      STORAGE_KEYS.SETTINGS,
+      STORAGE_KEYS.MIGRATIONS,
+    ]);
+    const rawSettings = stored[STORAGE_KEYS.SETTINGS];
+    const migrations = readMigrationState(stored[STORAGE_KEYS.MIGRATIONS]);
+
+    if (rawSettings === undefined || rawSettings === null) {
       const initial: ExtensionSettings = {
         ...DEFAULT_SETTINGS,
         intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
         protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
       };
-      await storageService.set(STORAGE_KEYS.SETTINGS, initial);
+      await storageService.setMany({
+        [STORAGE_KEYS.SETTINGS]: initial,
+        [STORAGE_KEYS.MIGRATIONS]: {
+          ...migrations,
+          protectionLockDefaultsV411a: true,
+        },
+      });
       return initial;
     }
-    const validated = validateSettings(raw);
-    return validated;
+
+    if (!migrations.protectionLockDefaultsV411a) {
+      return this.migrateExistingSettings(rawSettings, migrations);
+    }
+
+    return validateSettings(rawSettings);
+  }
+
+  private async migrateExistingSettings(
+    rawSettings: unknown,
+    migrations: MigrationStateRecord
+  ): Promise<ExtensionSettings> {
+    const validated = validateSettings(rawSettings);
+    const rawRecord =
+      rawSettings && typeof rawSettings === 'object'
+        ? (rawSettings as Record<string, unknown>)
+        : {};
+    const rawLock = rawRecord.protectionLock;
+
+    const shouldResetInheritedLock =
+      !migrations.userConfiguredProtectionLock &&
+      isLegacyAutoProtectionLockDefault(rawLock);
+
+    const nextSettings: ExtensionSettings = shouldResetInheritedLock
+      ? {
+          ...validated,
+          protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
+        }
+      : validated;
+
+    const nextMigrations: MigrationStateRecord = {
+      ...migrations,
+      protectionLockDefaultsV411a: true,
+      userConfiguredProtectionLock:
+        migrations.userConfiguredProtectionLock || !shouldResetInheritedLock,
+    };
+
+    await storageService.setMany({
+      ...(shouldResetInheritedLock ? { [STORAGE_KEYS.SETTINGS]: nextSettings } : {}),
+      [STORAGE_KEYS.MIGRATIONS]: nextMigrations,
+    });
+
+    return nextSettings;
   }
 
   async updateSettings(
@@ -192,7 +292,22 @@ class SettingsRepository {
         ? { ...current.protectionLock, ...partial.protectionLock }
         : current.protectionLock,
     });
-    await storageService.set(STORAGE_KEYS.SETTINGS, merged);
+
+    if (partial.protectionLock !== undefined) {
+      const rawMigrations = await storageService.get<unknown>(STORAGE_KEYS.MIGRATIONS, null);
+      const migrations = readMigrationState(rawMigrations);
+      await storageService.setMany({
+        [STORAGE_KEYS.SETTINGS]: merged,
+        [STORAGE_KEYS.MIGRATIONS]: {
+          ...migrations,
+          protectionLockDefaultsV411a: true,
+          userConfiguredProtectionLock: true,
+        },
+      });
+    } else {
+      await storageService.set(STORAGE_KEYS.SETTINGS, merged);
+    }
+
     return merged;
   }
 
@@ -262,7 +377,13 @@ class SettingsRepository {
       intervention: { ...DEFAULT_INTERVENTION_SETTINGS },
       protectionLock: { ...DEFAULT_PROTECTION_LOCK_SETTINGS },
     };
-    await storageService.set(STORAGE_KEYS.SETTINGS, resetValue);
+    await storageService.setMany({
+      [STORAGE_KEYS.SETTINGS]: resetValue,
+      [STORAGE_KEYS.MIGRATIONS]: {
+        protectionLockDefaultsV411a: true,
+        userConfiguredProtectionLock: false,
+      } satisfies MigrationStateRecord,
+    });
     return resetValue;
   }
 }

@@ -249,8 +249,9 @@ describe('Phase 4A: Built-in Adult Content Protection', () => {
     assert.equal(hit.ruleSource, 'built_in');
     assert.equal(hit.recommendedAction, 'block_page');
     assert.ok(hit.matchedKeywordId.startsWith('builtin:'));
-    // Privacy: raw built-in phrase must not be exposed in detection payload.
-    assert.equal(hit.matchedKeyword, '[built-in rule]');
+    // Single triggering phrase is populated at runtime while full page snippet stays empty.
+    assert.equal(hit.matchedKeyword, 'hogtied girl');
+    assert.equal(hit.matchedPhrase, 'hogtied girl');
     assert.equal(hit.matchedText, '');
   });
 
@@ -899,7 +900,7 @@ describe('Phase 4B: Foreground Protection Lock Controls & Persistence', () => {
     assert.deepEqual(migrated.protectionLock, DEFAULT_PROTECTION_LOCK_SETTINGS);
 
     const validatedDirect = validateSettings(legacyPhase3Settings);
-    assert.equal(validatedDirect.protectionLock.enabled, true);
+    assert.equal(validatedDirect.protectionLock.enabled, false);
     assert.equal(
       validatedDirect.protectionLock.deactivationDelayMinutes,
       DEFAULT_PROTECTION_LOCK_SETTINGS.deactivationDelayMinutes

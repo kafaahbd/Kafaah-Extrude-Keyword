@@ -343,7 +343,9 @@ describe('Phase 4.1 Part A: Foreground-Verified Protection Lock', () => {
 
     await stepDwell(attempt.attemptId, attempt.tabId, 10_000);
 
-    await controller.handleWindowFocusChanged(FOREGROUND_LOCK_LIMITS.WINDOW_ID_NONE);
+    tabWindowAdapter.windows.set(1, { id: 1, focused: false });
+    tabWindowAdapter.windows.set(2, { id: 2, focused: true });
+    await controller.handleWindowFocusChanged(2);
     const after = await controller.getForegroundLockState(attempt.attemptId);
     assert.equal(after.state.attempt?.status, 'invalidated');
     assert.equal(after.state.attempt?.invalidationReason, 'window_unfocused');

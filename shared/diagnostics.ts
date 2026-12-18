@@ -13,7 +13,15 @@ export type DiagnosticStage =
   | 'bg_response_received'
   | 'overlay_mounted'
   | 'visual_reminder_hydrated'
-  | 'audio_status_settled';
+  | 'audio_status_settled'
+  | 'lock_attempt_started'
+  | 'lock_view_registered'
+  | 'lock_heartbeat_received'
+  | 'lock_blur_ignored_same_window'
+  | 'lock_focus_verification_started'
+  | 'lock_focus_restored'
+  | 'lock_invalidated'
+  | 'lock_completed';
 
 export interface DiagnosticRecordInput {
   traceId?: string;

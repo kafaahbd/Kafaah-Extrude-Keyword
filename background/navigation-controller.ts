@@ -5,6 +5,7 @@ import type { GoBackResponseData } from '../shared/messages';
 
 interface TabNavigationRecord {
   documentKey: string;
+  navigationGeneration?: number;
   timestamp: number;
 }
 
@@ -15,7 +16,8 @@ export class NavigationController {
 
   async handleGoBackRequest(
     tabId: number | undefined,
-    documentKey: string
+    documentKey: string,
+    navigationGeneration?: number
   ): Promise<GoBackResponseData> {
     if (typeof tabId !== 'number') {
       return {
@@ -27,9 +29,14 @@ export class NavigationController {
 
     const now = Date.now();
     const previous = this.lastGoBackByTab.get(tabId);
+    const sameGeneration =
+      previous?.navigationGeneration === undefined ||
+      navigationGeneration === undefined ||
+      previous.navigationGeneration === navigationGeneration;
     if (
       previous &&
       previous.documentKey === documentKey &&
+      sameGeneration &&
       now - previous.timestamp < LIMITS.GO_BACK_COOLDOWN_MS
     ) {
       return {
@@ -39,7 +46,7 @@ export class NavigationController {
       };
     }
 
-    this.recordAttempt(tabId, { documentKey, timestamp: now });
+    this.recordAttempt(tabId, { documentKey, navigationGeneration, timestamp: now });
 
     await interventionController.stopSound();
 

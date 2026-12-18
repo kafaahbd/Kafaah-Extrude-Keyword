@@ -734,6 +734,7 @@ function makeDetection(overrides: Partial<DetectionResult> = {}): DetectionResul
     matchRule: 'exact_normalized_phrase',
     detectionSource: 'page_content',
     recommendedAction: 'block_page',
+    ruleSource: 'custom',
     timestamp: Date.now(),
     ...overrides,
   };
@@ -1343,7 +1344,7 @@ describe('Phase 3.6 Detection Reliability Remediation', () => {
     const firstDecision = decisionEngine.evaluate({
       detection: firstDetection,
       settings: makeSettings({ defaultBlockingMode: 'block_page' }),
-      keywordEntry: undefined,
+      keywordEntry: makeKeyword('k1', 'spa hazard'),
       documentKey: currentUrl,
     });
     assert.equal(firstDecision.shouldBlock, true);
@@ -1446,10 +1447,11 @@ describe('Phase 3.6 Detection Reliability Remediation', () => {
     const docKey = 'https://example.com/loop-check';
 
     const det1 = makeDetection({ detectionId: 'det_a' });
+    const kwEntry = makeKeyword('kw_1', 'harmful phrase');
     const d1 = engine.evaluate({
       detection: det1,
       settings: settingsGoBack,
-      keywordEntry: undefined,
+      keywordEntry: kwEntry,
       documentKey: docKey,
     });
     assert.equal(d1.action, 'go_back');
@@ -1463,7 +1465,7 @@ describe('Phase 3.6 Detection Reliability Remediation', () => {
     const d2 = engine.evaluate({
       detection: det2,
       settings: settingsGoBack,
-      keywordEntry: undefined,
+      keywordEntry: kwEntry,
       documentKey: docKey,
     });
     assert.equal(d2.action, 'block_page');
@@ -1475,7 +1477,7 @@ describe('Phase 3.6 Detection Reliability Remediation', () => {
     const d3 = engine.evaluate({
       detection: det1,
       settings: settingsBlock,
-      keywordEntry: undefined,
+      keywordEntry: kwEntry,
       documentKey: docKey2,
     });
     assert.equal(d3.shouldBlock, true);
@@ -1487,7 +1489,7 @@ describe('Phase 3.6 Detection Reliability Remediation', () => {
     const d4 = engine.evaluate({
       detection: det1,
       settings: settingsBlock,
-      keywordEntry: undefined,
+      keywordEntry: kwEntry,
       documentKey: docKey2,
     });
     assert.equal(d4.shouldBlock, true);
